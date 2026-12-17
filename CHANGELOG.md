@@ -22,7 +22,10 @@ README antes que ésta.
 - **El agente declara con qué privilegio corre** (D27) y **cuánto puede tardar**.
   El kernel ofrece los dos modos y no elige.
 - **El IOMMU arranca encendido y vacío** (D8): sin declarar nada, ningún aparato
-  llega a la memoria. VT-d y SMMUv3.
+  llega a la memoria. VT-d y SMMUv3, todas las unidades que haya.
+- **GICv2 y GICv3**, y en x86_64 núcleos de más de ocho bits de número (x2APIC).
+- **Un handler del agente que no vuelve se corta**, si el agente declaró cuánto
+  puede tardar.
 - La máquina se describe por **ACPI y por device tree**, y cuál usar no lo elige
   el kernel: es cuál dejó el firmware.
 

@@ -142,6 +142,10 @@ impl Platform for X86_64 {
         false
     }
 
+    fn has_serial(&self) -> bool {
+        uart::present()
+    }
+
     fn serial_from_machine(&self) -> bool {
         false
     }

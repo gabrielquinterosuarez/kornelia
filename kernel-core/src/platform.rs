@@ -294,6 +294,10 @@ pub trait Platform {
 
     /// Programa el timbre del cable serie y lo enciende (D5, D17).
     ///
+    /// De paso enciende el controlador de interrupciones, que usa todo lo demás. Eso
+    /// va **haya o no puerto serie**: sin cable el núcleo igual tiene que poder
+    /// dormir y despertar a los otros. `Ok(0)` es que no hay a quién ponerle timbre.
+    ///
     /// Mientras esto no exista, el kernel tiene que preguntarle al UART byte por
     /// byte, y eso quema un núcleo entero. Devuelve el número de timbre que
     /// quedó asignado, para poder informarlo.
@@ -465,6 +469,10 @@ pub trait Platform {
     /// esta arquitectura sabe manejar, ya mapeada. Si no lo es, el cordón se
     /// pierde en la primera escritura.
     unsafe fn use_serial_at(&mut self, addr: u64) -> bool;
+
+    /// Si esta máquina tiene un puerto serie que se sepa manejar. Muchas PC de hoy no
+    /// traen ninguno.
+    fn has_serial(&self) -> bool;
 
     /// Si el puerto serie en uso es el que informó la máquina.
     fn serial_from_machine(&self) -> bool;

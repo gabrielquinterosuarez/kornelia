@@ -67,7 +67,7 @@ Si dos términos te suenan iguales, el lugar es [[Falsos-amigos]].
 ## F
 
 - **Fault** — Excepción de la que **sí** se puede volver, porque la instrucción no alcanzó a cambiar nada. En Kornelia vuelve al agente como dato (P5). Ver [[Fault]].
-- **FIQ** — La interrupción de alta prioridad de ARM, que `msr daifset, #2` no tapa. Sería el segundo escalón para cortar un núcleo, y [[39-Plazos-y-cortes|en esta máquina no se puede usar]].
+- **FIQ** — La interrupción de alta prioridad de ARM, que `msr daifset, #2` no tapa. Es el segundo escalón para cortar un núcleo, [[39-Plazos-y-cortes|y sólo se puede usar con GICv3]].
 - **Firmware** — Código que ya venía en la máquina. UEFI es firmware. Ver [[Firmware]].
 - **Flip-flop** — El circuito que guarda un bit capturándolo **en el flanco** del reloj. Un registro de 64 bits son 64 de estos. Ver [[Flip-flop]].
 

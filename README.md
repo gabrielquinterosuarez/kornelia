@@ -323,19 +323,18 @@ equivocada leyendo lo de arriba.
   quiere decir "ethernet" y abajo de esa clase cada modelo tiene registros que no
   se parecen en nada. D20 ya lo anticipaba al hablar de "una lista conocida": la
   lista existe porque no hay forma de no tenerla.
-- **No maneja GICv3**, el controlador de interrupciones de los ARM más nuevos. Lo
-  reconoce, lo dice y contesta igual, pero preguntándole al cable en vez de dormir, y
-  sin poder arrancar otros núcleos.
 - **Se auditó entero** el 2026-12-16: [`docs/AUDITORIA.md`](docs/AUDITORIA.md) dice qué
   se encontró, y qué quedó escrito sin poder probarse en QEMU.
 - **No hay INTx**, el camino viejo de interrupciones de PCI. Saber qué cable le
   toca a un aparato pide interpretar AML, que es un lenguaje entero adentro de
   ACPI. MSI lo hace innecesario y es lo que usan los aparatos de hoy.
-- **En aarch64 no se puede cortar un núcleo que enmascaró las interrupciones.**
-  No es una deuda: este GIC no sabe reconocer una interrupción del Grupo 1, y el
-  diagnóstico está medido y cerrado en `CLAUDE.md`. El kernel **publica hasta
-  dónde llega** (`describe exec` trae `cancel`) en vez de prometer un corte que
-  no llega.
+- **En un ARM con GICv2 no se puede cortar un núcleo que enmascaró las
+  interrupciones.** Con GICv3 sí. No es una deuda: el controlador viejo no sabe
+  reconocer las del segundo grupo, y está medido en `CLAUDE.md`. El kernel
+  **publica hasta dónde llega** (`describe exec` trae `cancel`) en vez de prometer
+  un corte que no llega.
+- **No arranca por BIOS**, sólo por UEFI. Es lo que hay en cualquier máquina de los
+  últimos diez años largos.
 - **El nombre es provisorio.** Ver `libro/_El-nombre.md`.
 
 ## Lo que sigue

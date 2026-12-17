@@ -215,6 +215,22 @@ de D25— y el kernel lo corre antes de escuchar el cable, con la misma red que
 máquina inútil en cada arranque y habría que sacarle el disco. La ventana dura
 **dos segundos de verdad**, no un número de vueltas, porque ahora hay reloj.
 
+**Y el GIC es el que la máquina traiga, 2 o 3.** Es otro controlador, no una versión: en
+el 3 la parte de cada núcleo son registros del procesador, aparece un **redistribuidor**
+por núcleo, y un aparato interrumpe a través de un **ITS**, que mira *quién* escribió.
+Por eso ahí `irq.install {msi}` pide también `device`, y esa interrupción no se puede
+hacer sonar a mano — `describe interrupts` lo dice (`needs_device`). Lo que cambia entre
+los dos vive en `gic.rs` e `its.rs`; el reparto es uno solo.
+
+**Y en x86_64, un núcleo de número 255 o más se nombra con 32 bits** (x2APIC). Ahí el
+controlador de cada núcleo son registros y no memoria, así que los timbres que publica el
+kernel traen `how`: `memory` o `msr`. Se usa sólo cuando hace falta.
+
+**Y están todos los IOMMU, no el primero.** Una máquina con varias raíces de bus trae uno
+en cada una, y cada uno nombra a los aparatos a su manera: cuál le toca a cada aparato y
+con qué número lo ve llegar lo dicen la IORT o el device tree (`acpi::route`). Se prenden
+todos o ninguno.
+
 **Y el blob corre sin privilegio** (`supervised`), que era el último lugar donde
 el kernel se salteaba su propia regla. Corría `raw` justo en el núcleo que
 atiende el protocolo, así que podía enmascarar las interrupciones y dejar el
@@ -386,12 +402,18 @@ reemplazable (D20) y se compila con `./scripts/build-blob.sh`.
 medio de cualquier cosa, así que su fault llegaba al mismo lugar que uno del
 kernel y detenía la máquina. Ahora va con punto de recuperación: queda anotado en
 `describe {what:["handlers"]}`, su interrupción se calla, y la máquina sigue. Y
-`release` lo desinstala, que es la única forma de sacarlo.
+`release` lo desinstala, que es la única forma de sacarlo. **Y uno que no vuelve,
+también:** `irq.install {deadline_ms}` es el mismo acuerdo que en `exec` — cuánto es
+demasiado lo dice el agente, y si no dice nada el kernel no opina. Mientras corre uno con
+plazo entran las interrupciones más prioritarias que él, que son el reloj y el cable.
 
 **Y cada canal tiene su propio buffer** (D17). Con uno solo, medio pedido por el
 buzón —un datagrama que se pierde alcanza— dejaba sordo al cable. Además, un
 pedido que queda a medias y se calla tres segundos se descarta: es lo que hace que
-el agente se pueda ir en cualquier momento y volver (D14).
+el agente se pueda ir en cualquier momento y volver (D14). Y el que vuelve no tiene por
+qué esperarlos: **corta la línea** (la señal de *break*, que no es un byte y por eso no se
+confunde con ninguno) y el kernel arranca de cero en el acto. `client.py --connect` lo
+hace solo. Sin eso, lo primero que decía podía **completar** el pedido del que se fue.
 
 El portón es `./scripts/check.sh`: frontera + idioma + **las citas del libro** +
 los tests + compila las
@@ -400,7 +422,9 @@ cargar un programa del disco con el blob compilado, **y
 bootea aarch64 una vez más sin ACPI** para que el device tree no sea una
 intención. Y al final **máquinas distintas de las de siempre**: con 8 GiB, con un
 IOMMU de tres niveles, con un SMMU de etapa 1, en EL2, con un GICv3. Cada una de esas no arrancaba o
-quedaba muda, y las dos de siempre no lo mostraban.
+quedaba muda, y las dos de siempre no lo mostraban. También una PC **sin puerto
+serie** (se la mira por la pantalla), y si el QEMU es nuevo, una con núcleos de
+número 256 y otra con dos SMMU; si no lo es, el portón dice cuáles no armó.
 Corrélo antes de commitear; CI corre exactamente ese script.
 
 ## Lo que sigue
@@ -435,42 +459,17 @@ cubría todavía:
    de hoy no tienen cable, escriben un dato en una dirección. Lo que **no** está es el camino
    viejo (INTx), y no es olvido: saber qué cable le toca a un aparato pide interpretar AML, un
    lenguaje entero adentro de ACPI. MSI lo hace innecesario.
-5. **El segundo escalón para cortar un núcleo no se puede hacer en esta máquina, y ahora se
-   sabe por qué.** En x86_64 está: el NMI corta hasta al que hizo `cli`. En ARM sería el FIQ
-   —`msr daifset, #2` no lo tapa— y para eso hace falta dejar el timbre del corte en el
-   **Grupo 0** del GIC (que es el único que se puede entregar como FIQ) y mover **todo lo
-   demás** al Grupo 1, porque hoy todas nuestras interrupciones son del Grupo 0 y prender
-   `FIQEn` las mandaría a todas por ahí — y entonces no habría dos escalones sino uno.
+5. **El segundo escalón para cortar un núcleo depende de la máquina, y se publica** (`describe
+   exec` trae `cancel`). En x86_64 es el NMI. En aarch64 es el FIQ, y **sólo con GICv3**: ahí el
+   Grupo 0 entra por FIQ y el 1 por IRQ, y cada uno se reconoce con su propio registro. Por el 0
+   van las dos que cortan —el plazo y el pedido de otro núcleo— y todo lo demás por el 1.
 
-   El diagnóstico, medido y cerrado. **El Grupo 1 no se puede reconocer en este GIC:**
-
-   - Los grupos existen y se habilitan: `GICD_CTLR` y `GICC_CTLR` aceptan `EnableGrp1`, y
-     `FIQEn` también — se les escribe y leen de vuelta lo escrito (`0x3` y `0xb`).
-   - Con el Grupo 1 habilitado, una interrupción puesta ahí **queda pendiente** (`GICD_ISPENDR`
-     la muestra) y el GIC la considera de prioridad suficiente. No es un problema de
-     habilitación ni de prioridad ni del `PMR`.
-   - Pero `GICC_IAR` devuelve **1022**, y ese número no es basura: significa "la pendiente es
-     del Grupo 1 y vos lees desde el mundo seguro; si la querés, reconocela por `GICC_AIAR`".
-   - Y **`GICC_AIAR` lee cero**, porque los registros del otro grupo existen sólo con
-     extensiones de seguridad, y este GIC no las tiene (`GICD_TYPER` bit 10 en cero).
-
-   O sea: el GIC nos manda a una puerta que en esta máquina no está construida. Sin poder
-   reconocer una interrupción no hay handler posible, así que las normales no pueden vivir en
-   el Grupo 1, así que el corte no puede quedarse solo en el Grupo 0. **La limitación es de la
-   máquina, no del kernel** — y por eso el kernel **lo publica** (`describe exec` trae
-   `cancel`) en vez de prometer un corte que no llega.
-
-   **Dónde sí se podría:** en **GICv3**, donde el Grupo 0 se entrega como FIQ a EL1 y hay
-   `ICC_IAR0_EL1`/`ICC_IAR1_EL1` de verdad, sin depender de extensiones de seguridad. Pero eso
-   es un driver nuevo entero (redistribuidores por núcleo, la interfaz por registros de
-   sistema) **y se lleva puesto el MSI**: con GICv3, QEMU no da el frame GICv2m que usa
-   `irq.install {msi:true}` sino el ITS, que es otro driver grande. Es un proyecto, no un
-   pendiente.
-
-   Y el intento anterior falló por otra razón, más tonta y que conviene no repetir: movía
-   interrupciones al Grupo 1 **sin habilitar el Grupo 1** (`GICC_CTLR` se quedaba en `1`). Con
-   eso nada se entrega, con `FIQEn` prendido o apagado — que es justo lo que se había observado
-   y llevó a descartar el FIQ como sospechoso cuando el FIQ nunca había estado en juego.
+   En un **GICv2 no se puede**, medido y cerrado: con el Grupo 1 habilitado la interrupción queda
+   pendiente, pero `GICC_IAR` devuelve **1022** ("es del otro grupo, reconocela por `GICC_AIAR`") y
+   `GICC_AIAR` lee cero, porque esos registros existen sólo con extensiones de seguridad
+   (`GICD_TYPER` bit 10). Tampoco en un GICv3 donde el Grupo 0 es del mundo seguro
+   (`GICD_CTLR.DS` en cero, o un EL3 arriba): tocarlo ahí es un fault. Y aun donde se puede hay un
+   techo: `msr daifset, #3` tapa los dos.
 
 
 ## Cosas que ya costaron caras
@@ -478,6 +477,18 @@ cubría todavía:
 Bugs que aparecieron una vez, no se ven venir, y **no se parecen a su causa**.
 Están acá para no volver a pagarlos:
 
+- **El controlador anuncia una sola interrupción: la más prioritaria de las que esperan.** Un
+  handler colgado con las comunes tapadas se tenía que cortar por la otra línea, y no pasaba
+  nada. Había llegado un byte del cable, que era la más prioritaria: quedaba esperando detrás de
+  la máscara, y el reloj —que entraba por la línea que **no** estaba tapada— no se anunciaba
+  nunca. Lo que corta tiene que ser lo más prioritario de todo, también que el cordón.
+- **El firmware deja el GIC para que nadie entre encima de nadie** (el *binary point* en 7). El
+  reloj que corta a un handler esperaba a que el handler terminara. Otra cosa que hay que
+  establecer en vez de heredar.
+- **Un núcleo perdido sigue corriendo.** `release` devolvía la memoria donde un núcleo sordo daba
+  vueltas, el siguiente reclamo escribía ahí, y el núcleo ejecutaba lo que hubiera escrito el
+  nuevo dueño. Se vio como *"el aparato escribió sin permiso"*, o sea como un agujero del IOMMU,
+  y no tenía nada que ver. Ahora mientras haya un núcleo corriendo ahí no se suelta.
 - **Las dos máquinas de prueba eran siempre las mismas dos.** CI nunca dio verde y
   nadie sabía por qué: el QEMU de esa distribución arma el IOMMU con tres niveles de
   tablas y el de acá con cuatro, y el kernel daba cuatro por sentado sin preguntar.

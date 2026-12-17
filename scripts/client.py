@@ -4995,6 +4995,38 @@ def read_screen(path):
     return lines, colors
 
 
+def watch_without_serial(proc, timeout, qmp_path):
+    """Una PC sin puerto serie: se la mira por la pantalla, que es lo que hay.
+
+    No hay protocolo que probar, porque no hay por donde: el transporte lo trae el
+    blob. Lo que se comprueba es que llegue hasta el final **y que el blob corra** —
+    un puerto vacio se lee como unos, y el kernel creia que alguien lo cancelaba.
+    """
+    image = os.path.join(SCRATCH, f"sin-serie-{os.getpid()}.ppm")
+    deadline = time.time() + timeout
+    lines = []
+    while time.time() < deadline and proc.poll() is None:
+        time.sleep(1)
+        if qmp_screendump(qmp_path, image):
+            continue
+        try:
+            lines, _ = read_screen(image)
+        except (OSError, ValueError, TypeError):
+            continue
+        if any(MARKER.decode() in x for x in lines):
+            break
+    for x in lines:
+        if x:
+            print(f"  {x}")
+    if os.path.exists(image):
+        os.unlink(image)
+    if any(MARKER.decode() in x for x in lines):
+        print("\n  sin puerto serie: ok")
+        return 0
+    print("\n  FALLA: la pantalla no llego al final del arranque")
+    return 1
+
+
 def test_screen(proc, timeout, arch, qmp_path):
     """El kernel escribe en la pantalla los mismos bytes que manda por el cable.
 
@@ -5836,6 +5868,8 @@ def main():
                     help="cuantos nucleos darle a QEMU")
     ap.add_argument("--no-acpi", action="store_true",
                     help="arranca sin ACPI, para que la maquina se describa por device tree")
+    ap.add_argument("--no-serial", action="store_true",
+                    help="una PC sin puerto serie: se la mira por la pantalla")
     ap.add_argument("--kvm", action="store_true",
                     help="que el codigo lo ejecute el silicio de verdad, no la emulacion")
     ap.add_argument("--write-payload", metavar="RUTA",
@@ -5947,6 +5981,8 @@ def main():
     env = dict(os.environ)
     if args.no_acpi:
         env["NO_ACPI"] = "1"
+    if args.no_serial:
+        env["NO_SERIAL"] = "1"
     # Por que puerto del host se le habla a la placa del agente. Se elige uno
     # libre en vez de horneado para que dos maquinas puedan correr a la vez: si
     # el puerto estuviera tomado, QEMU no arrancaria — y la falla se veria como
@@ -5972,6 +6008,8 @@ def main():
                                 stderr=None if args.raw else subprocess.PIPE,
                                 cwd=ROOT, bufsize=0, env=env)
     try:
+        if args.no_serial:
+            return watch_without_serial(proc, args.timeout, qmp_path)
         if not args.connect:
             print(f"arrancando {args.arch} en QEMU...")
             try:

@@ -86,7 +86,7 @@ Acá no hay kernel todavía. Hay silicio, y hace falta entender qué le pide un 
 - [[36-Nivel-contra-flanco]] — el pulso que se perdía, y cómo se encontró.
 - [[37-El-reloj-contadores-y-no-saber-la-frecuencia]]
 - [[38-Dormir-en-vez-de-girar]] — `hlt`, `wfi`, y el timbre del cable serie.
-- [[39-Plazos-y-cortes]] — `deadline_ms`, el NMI, y por qué el FIQ no sirvió en esta máquina.
+- [[39-Plazos-y-cortes]] — `deadline_ms`, el NMI, y por qué el FIQ sirve con GICv3 y no con GICv2.
 
 ## Parte IX · Muchos núcleos
 

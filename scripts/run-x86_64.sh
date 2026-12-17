@@ -106,6 +106,11 @@ if [ -n "${SOCKET:-}" ]; then
 else
     SERIAL=(-serial stdio)
 fi
+# NO_SERIAL=1 es una PC de hoy: sin puerto serie. Lo unico que se puede ver es la
+# pantalla, y lo unico que puede hacer algo es el blob.
+if [ "${NO_SERIAL:-0}" = "1" ]; then
+    SERIAL=(-serial none)
+fi
 exec qemu-system-x86_64 \
     -machine q35 \
     `# -cpu max: el modelo por defecto (qemu64) NO tiene paginas de 1 GiB, que` \

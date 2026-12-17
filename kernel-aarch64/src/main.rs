@@ -151,6 +151,10 @@ impl Platform for AArch64 {
         true
     }
 
+    fn has_serial(&self) -> bool {
+        uart::base() != 0
+    }
+
     fn serial_from_machine(&self) -> bool {
         uart::from_machine()
     }

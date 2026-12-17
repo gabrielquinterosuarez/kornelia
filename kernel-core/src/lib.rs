@@ -100,8 +100,9 @@ pub fn main<P: Platform>(p: &mut P) -> ! {
 
     // Y el timbre del buzón, para que el agente pueda despertar al núcleo sin
     // pasar por el cable. SAFETY: el del cable ya está, y comparten controlador.
-    if with_doorbell {
-        let bell = unsafe { p.install_doorbell(&hw) };
+    let bell = unsafe { p.install_doorbell(&hw) };
+    // Si tampoco hay controlador, ya se dijo arriba y con el motivo.
+    if with_doorbell || bell.is_ok() {
         report_bell(p, bell);
     }
 
@@ -470,9 +471,14 @@ fn report_iommu<P: Platform>(
 /// núcleo entero — así que se dice.
 fn report_doorbell<P: Platform>(p: &mut P, r: Result<u8, &'static str>) -> bool {
     use core::fmt::Write;
+    let there_is_one = p.has_serial();
     let mut u = Umbilical::new(p);
 
     match r {
+        Ok(_) if !there_is_one => {
+            u.line("serial: this machine has none. The core sleeps between requests");
+            true
+        }
         Ok(v) => {
             let _ = write!(u, "serial: doorbell {v}, the core sleeps between requests\r\n");
             true

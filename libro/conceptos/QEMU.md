@@ -91,17 +91,17 @@ Las dos máquinas de prueba están en `scripts/run-x86_64.sh` y `scripts/run-aar
 
 | Bandera | Por qué está |
 |---|---|
-| `scripts/run-x86_64.sh:105#-cpu max` | El default `qemu64` **no tiene páginas de 1 GiB**, que es lo que D12 usa para el identity map. El default de QEMU es más austero que el hardware real, no al revés. |
-| `scripts/run-x86_64.sh:114#-device intel-iommu` y `scripts/run-aarch64.sh:40#MACHINE=virt,iommu=smmuv3` | D8: el IOMMU va encendido. Sin él, `dma.allow` no se puede probar contra nada. Los dos hacen lo mismo y no se parecen: ver [[IOMMU]]. |
-| `scripts/run-x86_64.sh:120#-device edu,dma_mask=0xffffffffffff` | `edu` es un **motor de DMA que se maneja con cuatro escrituras**: es el aparato que hace el DMA que el IOMMU tiene que bloquear. El `dma_mask` no es opcional — ver abajo. |
-| `scripts/run-x86_64.sh:129#-device nvme,serial=kornelia,drive=payload` | Un disco NVMe de verdad: es de donde D19 dice que el cargador se trae el resto, y es el aparato contra el que se prueba [[PCIe]] entero, BARs incluidos. Ver [[NVMe]]. |
-| `scripts/run-aarch64.sh:115#-cpu cortex-a57 -m 512` | Un modelo concreto de ARM, con RAM explícita: en `virt` el default no alcanza. |
+| `scripts/run-x86_64.sh:116#-cpu max` | El default `qemu64` **no tiene páginas de 1 GiB**, que es lo que D12 usa para el identity map. El default de QEMU es más austero que el hardware real, no al revés. |
+| `scripts/run-x86_64.sh:125#-device intel-iommu` y `scripts/run-aarch64.sh:40#MACHINE=virt,iommu=smmuv3` | D8: el IOMMU va encendido. Sin él, `dma.allow` no se puede probar contra nada. Los dos hacen lo mismo y no se parecen: ver [[IOMMU]]. |
+| `scripts/run-x86_64.sh:131#-device edu,dma_mask=0xffffffffffff` | `edu` es un **motor de DMA que se maneja con cuatro escrituras**: es el aparato que hace el DMA que el IOMMU tiene que bloquear. El `dma_mask` no es opcional — ver abajo. |
+| `scripts/run-x86_64.sh:140#-device nvme,serial=kornelia,drive=payload` | Un disco NVMe de verdad: es de donde D19 dice que el cargador se trae el resto, y es el aparato contra el que se prueba [[PCIe]] entero, BARs incluidos. Ver [[NVMe]]. |
+| `scripts/run-aarch64.sh:137#-cpu cortex-a57 -m 512` | Un modelo concreto de ARM, con RAM explícita: en `virt` el default no alcanza. |
 | `NO_ACPI=1` → `virt,...,acpi=off` | Arranca **sin tablas de [[ACPI]]**, así el firmware deja un [[Device-tree|device tree]] en su lugar. Es la única forma de ejercitar el otro dialecto, y el portón lo exige. Ver [[Device-tree]]. |
 | `"$@"` al final de las dos | Todo lo que le pases al script se le pasa a QEMU. Ahí van `-smp 4`, `-s -S`, `-monitor telnet:...`. |
 
 ### D26: el serie va crudo
 
-`scripts/run-x86_64.sh:101#SERIAL=(-serial stdio)` — **sin** el prefijo `mon:`, y no es un olvido.
+`scripts/run-x86_64.sh:107#SERIAL=(-serial stdio)` — **sin** el prefijo `mon:`, y no es un olvido.
 
 Con `mon:stdio`, QEMU multiplexa su monitor sobre la misma terminal, y ese multiplexor **se come el byte `0x01`** (Ctrl-A) como escape junto con el que le sigue. Por ese puerto viaja CBOR (D6) y, más adelante, código máquina: ahí `0x01` es un byte tan legítimo como cualquier otro, y perderlo **corrompe el mensaje en silencio**.
 
@@ -118,7 +118,7 @@ Con `SOCKET=<ruta>` el cable sale por un socket Unix en vez de por la terminal, 
 |---|---|
 | El kernel se reinicia una y otra vez y no se lee nada. | Falta `-no-reboot`. Con él, el triple fault apaga y el último mensaje queda en pantalla. |
 | Un `mem.write` grande corrompe el mensaje. | Puede ser el multiplexor comiéndose el `0x01`: revisá que `-serial` **no** tenga `mon:` (D26). |
-| Un mecanismo "no funciona" en QEMU. | Puede no estar implementado. Antes de culpar al kernel, buscá si el aparato emulado tiene esa capacidad — el GIC de esta máquina no tiene extensiones de seguridad, y por eso el FIQ no sirvió. |
+| Un mecanismo "no funciona" en QEMU. | Puede no estar implementado. Antes de culpar al kernel, buscá si el aparato emulado tiene esa capacidad — el GICv2 que arma por omisión no tiene extensiones de seguridad, y por eso ahí el FIQ no sirve. Con `-machine gic-version=3`, sí. |
 | `Could not access KVM kernel module`. | Falta `/dev/kvm`, el usuario no está en el grupo `kvm`, o ya estás adentro de una VM sin virtualización anidada. |
 | El kernel se cuelga usando páginas de 1 GiB. | El `-cpu` por omisión no las tiene. `-cpu max`. |
 | El aparato aparece en `info pci` pero su BAR devuelve ceros. | O el ancho del acceso está mal ([[MMIO]]), o el BAR no está mapeado en las tablas del kernel. `info mtree` decide cuál de las dos. |

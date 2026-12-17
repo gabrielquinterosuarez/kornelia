@@ -169,7 +169,7 @@ Casi. Hay cuatro lugares donde el desorden se nota, y los cuatro importan para u
 // la lectura y dos medidas seguidas salen al reves.
 ```
 
-Está en el kernel de este libro: `kernel-x86_64/src/main.rs:533#"lfence",`. Lo probaste sin saberlo en [[P02-Medir-el-reloj-y-las-latencias]].
+Está en el kernel de este libro: `kernel-x86_64/src/main.rs:537#"lfence",`. Lo probaste sin saberlo en [[P02-Medir-el-reloj-y-las-latencias]].
 
 **2. Cuando otro núcleo mira.** El retiro en orden garantiza el orden **para vos**. Otro núcleo puede ver tus escrituras en otro orden. Para eso están las barreras de memoria, y es la razón de fondo de que este proyecto compile las dos arquitecturas: x86 tiene un modelo de memoria fuerte que **esconde** barreras faltantes, y ARM las expone. Ver [[42-Ordenamiento-de-memoria]].
 

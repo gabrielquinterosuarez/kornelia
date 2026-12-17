@@ -26,7 +26,7 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 | Faults | `kernel-core/src/fault.rs` (formato) + `idt.rs` / `vectors.rs` (captura). |
 | Tocar memoria que puede rechazar el acceso | `guarded.rs` de cada arquitectura. Es el punto de recuperación de `exec`, usado afuera de `exec`. |
 | Otros núcleos | `kernel-core/src/work.rs` (buzón) + `smp.rs` de cada arquitectura. |
-| Interrupciones | `irq.rs` de cada arquitectura + `kernel-core/src/handlers.rs`. |
+| Interrupciones | `irq.rs` de cada arquitectura + `kernel-core/src/handlers.rs`. En aarch64 lo que cambia entre GICv2 y GICv3 está en `gic.rs`, y el que recibe las de los aparatos en un GICv3, en `its.rs`. |
 | IOMMU | `kernel-x86_64/src/iommu.rs` (VT-d) y `kernel-aarch64/src/smmu.rs` (SMMUv3). Hacen lo mismo y no se parecen en nada: empezar por el de x86, que es el más simple. |
 | El segundo canal | `kernel-core/src/channel.rs`. |
 | Devolver memoria | `kernel-core/src/protocol.rs::give_back`: el único camino, y donde se revoca **todo** lo que se repartió. Si un verbo le entrega algo nuevo al kernel, se devuelve ahí. |
@@ -58,7 +58,9 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
    tree. Ahí se le exige el IOMMU contra un aparato de verdad, que es la prueba
    que usa todo lo que sale de la descripción junto.
 10. **Y máquinas distintas de las de siempre**: con 8 GiB, con un IOMMU de tres niveles, con un SMMU de
-   etapa 1, en EL2 y con un GICv3. El kernel andaba en las dos de siempre y no en ninguna de estas.
+   etapa 1, en EL2, con un GICv3, sin puerto serie, con núcleos de número 256 y con dos SMMU. El
+   kernel andaba en las dos de siempre y no en ninguna de estas. Las dos últimas piden un QEMU
+   nuevo: si no lo es, el portón las nombra en vez de callarlas.
 
 El paso 6 es el que atrapa lo que importa: que compile no prueba nada. Cada
 prueba del cliente está escrita para **no poder pasar por accidente** — si el

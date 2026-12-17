@@ -80,14 +80,17 @@ pub unsafe fn install(hw: &Hardware) -> Result<u8, &'static str> {
     let Some(controller) = hw.interrupts.filter(|i| i.kind == "gic") else {
         return Err("the machine does not report a GIC");
     };
-    let Some(serial) = hw.serial else {
-        return Err("the machine does not report where the serial port is");
+    // Primero el controlador, que lo usa todo lo demas. Antes se miraba el cable
+    // primero, y una maquina sin puerto serie se quedaba tambien sin nucleos y sin
+    // plazos.
+    gic::install(&controller)?;
+
+    let Some(serial) = hw.serial.filter(|_| crate::uart::base() != 0) else {
+        return Ok(0);
     };
     if serial.gsi == 0 {
         return Err("the machine does not report which interrupt the serial raises");
     }
-    gic::install(&controller)?;
-
     CABLE = serial.gsi;
     gic::enable(CABLE, SERIAL_PRIORITY);
 

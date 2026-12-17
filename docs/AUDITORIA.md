@@ -115,22 +115,33 @@ en presente porque es lo que se encontró, no lo que hay. Las pruebas que lo sos
 **Escrito y sin probar**, porque hace falta una máquina que QEMU no imita o no se armó acá. Es lo
 primero para mirar si en hierro de verdad algo no anda:
 
-- varias unidades de VT-d, y la memoria que el firmware reserva para un aparato (RMRR). Si el
-  aparato está detrás de un puente, esa reserva no se respeta;
-- salir del modo x2APIC, y tablas de páginas de cinco niveles;
+- varias unidades de VT-d (en ARM se probó con dos SMMU), y la memoria que el firmware reserva para
+  un aparato (RMRR). Si el aparato está detrás de un puente, esa reserva no se respeta;
+- **salir** del modo x2APIC cuando el firmware deja al procesador ahí (entrar sí se probó), y tablas
+  de páginas de cinco niveles;
 - un IOMMU que no mira las cachés del CPU, y un SMMU de menos de 44 bits;
 - el mantenimiento de cachés y las barreras de ARM: en QEMU no hay cachés que ensuciar;
-- un device tree con buses que ven el mundo corrido (sólo en los tests);
-- una PC sin puerto serie (la detección está; QEMU siempre pone uno).
+- un GICv3 cuyo Grupo 0 es del mundo seguro, que es lo común en placas con firmware de ARM: ahí el
+  kernel no ofrece cortar a un núcleo que enmascaró, y eso se probó sólo por lectura;
+- un ITS sin tablas de dos niveles, o con páginas más chicas que 64 KiB;
+- un device tree con buses que ven el mundo corrido, o con varios SMMU (sólo en los tests: QEMU no
+  sabe describirlos así).
 
-**Sin hacer:**
+**Lo que había quedado sin hacer, y se hizo el 2026-12-17:**
 
-- **GICv3.** El kernel lo reconoce, lo dice y contesta preguntándole al cable; no duerme ni despierta
-  otros núcleos. Es un driver nuevo.
-- **Varios SMMU en ARM.** Se programa el primero. El kernel lo dice al arrancar y `describe iommu`
-  trae `units`.
-- **Núcleos con número de APIC de 255 para arriba**, que piden x2APIC.
-- **Un handler del agente que no vuelve** sigue colgando el núcleo: corre con privilegio y con las
-  interrupciones cerradas, y D27 ya lo dice.
-- **Un cliente que vuelve antes de los tres segundos** a un pedido que dejó por la mitad pierde ese
-  primer intento. El siguiente anda.
+| Qué | Cómo quedó |
+|---|---|
+| Driver de **GICv3** | Entero: núcleos, timbres, plazos y MSI por ITS. Donde se puede, además corta a un núcleo que enmascaró. |
+| **Varios SMMU** | Se prenden todos o ninguno, y cada aparato va al suyo con el número que ese le ve. |
+| **Núcleos de número 255 para arriba** | Con x2APIC. Probado con el 256 y el 257. |
+| **Un handler que no vuelve** | El agente declara `deadline_ms` en `irq.install`. Sin plazo, sigue siendo cosa suya. En x86_64 y en GICv2 no alcanza al que además tapa las interrupciones. |
+| **Volver antes de los tres segundos** | El que se engancha corta la línea y se arranca de cero en el acto. |
+
+Haciéndolo aparecieron cuatro cosas que la auditoría no vio: `release` devolvía memoria donde todavía
+corría un núcleo; en ARM, sin puerto serie tampoco había núcleos ni plazos; una interrupción que sonó
+mientras estaba callada le caía al próximo dueño; y en x86_64 la escritura que se publicaba para hacer
+sonar un MSI a mano sólo anda en QEMU: según el manual de Intel, en silicio no sale del núcleo.
+
+**Sin hacer:** en x86_64, un IO-APIC o un MSI que tenga que llegar a un núcleo de número 255 o más (pide
+que el IOMMU traduzca también interrupciones). Pasa sólo si el núcleo que **arranca** la máquina es uno
+de esos; en ese caso el kernel lo dice y le pregunta al cable en vez de dormir.

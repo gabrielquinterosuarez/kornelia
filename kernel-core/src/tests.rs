@@ -69,6 +69,10 @@ impl Platform for Fake {
         false
     }
 
+    fn has_serial(&self) -> bool {
+        true
+    }
+
     fn serial_from_machine(&self) -> bool {
         false
     }

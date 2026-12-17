@@ -13,6 +13,9 @@ fi
 
 failed=0
 skipped=0
+# Maquinas que el QEMU de aca no sabe armar. No es una falla, pero decir "todo en
+# verde" sin nombrarlas seria mentir.
+unbuildable=""
 step() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 bad()  { printf '\033[31mFALLA: %s\033[0m\n' "$1"; failed=1; }
 
@@ -575,12 +578,75 @@ if [ "${SKIP_QEMU:-0}" != "1" ] && command -v python3 >/dev/null; then
     odd aarch64-el2 --arch aarch64 --qemu "-machine virtualization=on" --cores --dma
     closed "nucleos: ok (3 arrancados)" || bad "aarch64 desde EL2 no arranca los otros nucleos"
     closed "dma: ok" || bad "aarch64 desde EL2 no hace DMA"
-    # Un GICv3, que este kernel no maneja. Sin timbres no puede dormir ni despertar
-    # otros nucleos, pero **tiene que contestar y decirlo**: se dormia para siempre.
-    NO_ACPI=1 run aarch64-gicv3 240 --arch aarch64 --no-acpi --memory \
-        --qemu "-machine gic-version=3"
-    closed "lazo de memoria completo: ok" || bad "aarch64 con GICv3 no contesta"
-    grep -qFe "only drives the GICv2" <<<"$output" || bad "aarch64 no dice que no maneja GICv3"
+    # Un GICv3, que es lo que traen las placas de hoy. Es otro controlador: se le habla
+    # por registros del procesador, y un aparato interrumpe a traves de un ITS. Y trae
+    # una linea que la mascara comun no tapa, asi que ahi se le exige mas.
+    need() {
+        local name=$1
+        shift
+        for expected in "$@"; do
+            closed "$expected" || { bad "$name no cierra: $expected"; hint "FALLA:|MAL|reason" 8; }
+        done
+    }
+    odd aarch64-gicv3 --arch aarch64 --qemu "-machine gic-version=3" --what exec --cores \
+        --on-core --mailbox --doorbell --handler --during --msi --deadline --recover --hostile --dma
+    need aarch64-gicv3 "nucleos: ok (3 arrancados)" "trabajo en otro nucleo: ok" "buzon: ok" \
+        "timbre: ok" "handler: ok" "handler durante exec: ok" "msi: ok" "plazo: ok" \
+        "recuperar un nucleo: ok" "aguante: ok" "dma: ok"
+    grep -qFe "'cancel': 'even-if-masked'" <<<"$output" \
+        || bad "aarch64 con GICv3 no ofrece cortar a un nucleo que enmascaro"
+    # Lo mismo, pero que la maquina lo cuente por el otro dialecto, y entregada en EL2.
+    NO_ACPI=1 odd aarch64-gicv3-device-tree --arch aarch64 --no-acpi \
+        --qemu "-machine gic-version=3,virtualization=on" --cores --msi --recover --dma
+    need aarch64-gicv3-device-tree "nucleos: ok (3 arrancados)" "msi: ok" \
+        "recuperar un nucleo: ok" "dma: ok"
+
+    # Una PC sin puerto serie, que son casi todas. No hay por donde hablarle: se la
+    # mira por la pantalla, y lo que corre es lo que el blob trae del disco.
+    step "una PC sin puerto serie"
+    BLOB=target/blob-x86_64.bin PAYLOAD="$payload_dir/x86_64-blobload.bin" \
+        run x86_64-sin-serie 120 --arch x86_64 --smp 2 --no-serial
+    closed "sin puerto serie: ok" || bad "x86_64 sin puerto serie no llega al final"
+    grep -qFe "the blob returned, leaving 0xc0ffee" <<<"$output" \
+        || bad "x86_64 sin puerto serie no corre el blob"
+
+    qemu_is_at_least() {
+        "qemu-system-$1" --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1 \
+            | { read -r have; [ "$(printf '%s\n%s\n' "$2" "$have" | sort -V | head -n 1)" = "$2" ]; }
+    }
+    # Nucleos con numero de 256 para arriba: se los nombra con 32 bits, y para eso el
+    # controlador de cada uno se maneja de otra forma.
+    if qemu_is_at_least x86_64 9.0; then
+        step "x86_64 con nucleos de numero 256"
+        far="-smp 1,sockets=3,cores=65,threads=1,maxcpus=195"
+        for core in 0 1; do
+            far="$far -device max-x86_64-cpu,socket-id=2,core-id=$core,thread-id=0"
+        done
+        run x86_64-x2apic 300 --arch x86_64 --smp 1 --qemu "$far" --what interrupts --memory \
+            --cores --on-core --mailbox --doorbell --handler --during --msi --deadline \
+            --recover --hostile --transport
+        need x86_64-x2apic "nucleos: ok (2 arrancados)" "trabajo en otro nucleo: ok" \
+            "buzon: ok" "timbre: ok" "handler: ok" "handler durante exec: ok" "msi: ok" \
+            "plazo: ok" "recuperar un nucleo: ok" "aguante: ok" "transporte: ok"
+        # Lo dice el codigo que corrio ahi, no el kernel.
+        grep -qE "corriendo en uno: +rax=256 " <<<"$output" \
+            || bad "x86_64 no corrio nada en el nucleo 256"
+    else
+        unbuildable="$unbuildable\n  - x86_64 con nucleos de numero 256 (QEMU 9.0)"
+    fi
+    # Dos raices de bus con un SMMU en cada una, y el disco en la segunda.
+    if qemu-system-aarch64 -device help 2>&1 | grep -q '"arm-smmuv3"'; then
+        step "aarch64 con dos SMMU"
+        SMMUS=2 run aarch64-dos-smmu 300 --arch aarch64 --smp 4 --what iommu --dma --msi --nvme
+        need aarch64-dos-smmu "dma: ok" "msi: ok" "nvme: ok"
+        grep -qFe "on, all 2 of them" <<<"$output" || bad "aarch64 no prende los dos SMMU"
+        SMMUS=2 BLOB=target/blob-aarch64.bin PAYLOAD="$payload_dir/aarch64-blobload.bin" \
+            run aarch64-dos-smmu-blob 240 --arch aarch64 --smp 4 --what claims
+        grep -qFe "the blob returned, leaving 0xc0ffee" <<<"$output" \
+            || bad "aarch64: el cargador no encuentra un disco en otra raiz"
+    else
+        unbuildable="$unbuildable\n  - aarch64 con dos SMMU (QEMU 10.2)"
+    fi
 fi
 
 echo
@@ -592,5 +658,8 @@ if [ "$skipped" -ne 0 ]; then
     # Decir "todo" seria mentir: lo que no se corrio no esta en verde.
     printf '\033[33mVERDE LO QUE SE CORRIO, pero NO se booteo nada (SKIP_QEMU)\033[0m\n'
     exit 0
+fi
+if [ -n "$unbuildable" ]; then
+    printf '\033[33mEste QEMU no sabe armar, y no se probo:\033[0m%b\n' "$unbuildable"
 fi
 printf '\033[32mTODO EN VERDE\033[0m\n'

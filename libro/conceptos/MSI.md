@@ -32,7 +32,7 @@ Es asombrosamente simple: el aparato guarda una **dirección** y un **dato**, y 
 flowchart LR
     A[Aparato PCIe] -->|escritura de 4 bytes| B{¿Quién responde<br/>a esa dirección?}
     B -->|x86_64| C[El APIC local<br/>0xFEE0_0000 + núcleo]
-    B -->|aarch64| D[Un frame GICv2m<br/>en el medio]
+    B -->|aarch64| D[Un frame GICv2m o un ITS<br/>en el medio]
     C --> E[Interrupción en ese núcleo]
     D --> E
 ```
@@ -51,6 +51,7 @@ Dónde vive la conversión cambia entre arquitecturas, y es una diferencia real:
 |---|---|---|
 | x86_64 | El **APIC local** del núcleo, directamente. La dirección se **arma**: `0xFEE0_0000` más el número de núcleo corrido 12 bits. | No |
 | aarch64 (GICv2m) | Un **frame** intermedio, un aparato aparte con sus propios registros. | **Sí**: dónde está el frame lo dice la MADT de ACPI |
+| aarch64 (GICv3) | Un **ITS**, que además mira **quién** escribió y lo busca en unas tablas en memoria: el número que escribe cada aparato es suyo, y dos pueden usar el mismo. | **Sí**: la MADT para encontrarlo, y la IORT para saber con qué número llega cada aparato |
 
 ## Cómo lo hace Linux
 
@@ -80,18 +81,18 @@ Fijate en `/proc/interrupts`: las filas con nombre `nvme0q1`, `nvme0q2`… son *
 | **Decisiones** | D9 (el handler lo escribe el agente), D8 (el IOMMU hace cumplir lo declarado) |
 | **Principios** | P4 (la máquina se describe), P6 |
 | **El verbo** | `irq.install {msi: true}` |
-| **Dónde vive** | `kernel-x86_64/src/irq.rs:903#const MSI_BASE: u64 = 0xFEE0_0000`, `kernel-aarch64/src/irq.rs:452#pub unsafe fn install_msi` |
+| **Dónde vive** | `kernel-x86_64/src/irq.rs:903#const MSI_BASE: u64 = 0xFEE0_0000`, `kernel-aarch64/src/irq.rs:455#pub unsafe fn install_msi` |
 
-**Con `msi`, el número lo elige el kernel.** Es la única excepción a que el agente diga qué quiere, y tiene una razón: el número es un recurso de la máquina y el agente no tiene cómo saber cuál está libre (`kernel-core/src/protocol.rs:2411#let by_write = a.msi.unwrap_or(false)`). Como la ranura se reserva **antes** de saber el número, hay que corregirla apenas la arquitectura lo devuelve — si no, el reparto no encontraría nunca ese handler (`kernel-core/src/protocol.rs:2482#handlers::set_interrupt(slot, interrupt)`).
+**Con `msi`, el número lo elige el kernel.** Es la única excepción a que el agente diga qué quiere, y tiene una razón: el número es un recurso de la máquina y el agente no tiene cómo saber cuál está libre (`kernel-core/src/protocol.rs:2430#let by_write = a.msi.unwrap_or(false)`). Como la ranura se reserva **antes** de saber el número, hay que corregirla apenas la arquitectura lo devuelve — si no, el reparto no encontraría nunca ese handler (`kernel-core/src/protocol.rs:2501#handlers::set_interrupt(slot, interrupt)`).
 
-Y la respuesta trae **la escritura que la dispara**, ahí mismo. No es un lujo: con MSI eso es exactamente lo que el agente necesita **para configurar su aparato** (la dirección y el dato que le va a poner en su registro de MSI). Mandarlo a buscarlo a `describe` sería un viaje de ida y vuelta por un dato que ese mismo pedido acaba de decidir.
+Y la respuesta trae, ahí mismo, **lo que hay que ponerle al aparato** (`message`: la dirección y el dato que van en su registro de MSI) y **cómo hacerla sonar a mano** (`trigger`). Parecen lo mismo y no siempre lo son: en x86_64 esa dirección, escrita por un núcleo, es la ventana de su propio APIC y no llega a ningún lado; y en un GICv3 a mano directamente no se puede, porque el ITS mira quién escribió. Por eso ahí además hay que decir para qué aparato es (`device`). Mandarlo a buscarlo a `describe` sería un viaje de ida y vuelta por un dato que ese mismo pedido acaba de decidir.
 
 Lo que **no** está es INTx, y no es olvido: es el punto 3 de más arriba. Saber qué cable le toca a un aparato pide interpretar AML, un lenguaje entero adentro de ACPI, y meter un intérprete de AML en un kernel que no tiene drivers sería absurdo. **MSI lo hace innecesario.**
 
 ## Cómo se ve roto
 
 > [!danger] El bug caro: el pulso que se perdía
-> El aparato escribía. El IOMMU dejaba pasar la escritura. Y la interrupción **no llegaba nunca**. La causa: por omisión el GIC trata las interrupciones de aparato como sensibles a **nivel**, y el frame GICv2m no sostiene la línea — la sube y la baja. El pulso se perdía si nadie lo tomaba en ese instante. Hay que configurarla por flanco escribiendo dos bits en `GICD_ICFGR` (`kernel-aarch64/src/irq.rs:460#const GICD_ICFGR: u64 = 0xC00`), el de arriba en uno: `kernel-aarch64/src/irq.rs:526#let cfg = GICD_ICFGR`. **Cómo se encontró:** separando las dos mitades. Hacer sonar la interrupción **a mano**, con la escritura que el kernel publica y sin aparato de por medio. Una de las dos mitades anda, y ya sabés cuál. Es la técnica general para "A hace X y B no se entera".
+> El aparato escribía. El IOMMU dejaba pasar la escritura. Y la interrupción **no llegaba nunca**. La causa: por omisión el GIC trata las interrupciones de aparato como sensibles a **nivel**, y el frame GICv2m no sostiene la línea — la sube y la baja. El pulso se perdía si nadie lo tomaba en ese instante. Hay que configurarla por flanco escribiendo dos bits en `GICD_ICFGR` (`kernel-aarch64/src/gic.rs:48#const ICFGR: u64 = 0xC00`), el de arriba en uno: `kernel-aarch64/src/gic.rs:381#pub unsafe fn on_edge`. **Cómo se encontró:** separando las dos mitades. Hacer sonar la interrupción **a mano**, con la escritura que el kernel publica y sin aparato de por medio. Una de las dos mitades anda, y ya sabés cuál. Es la técnica general para "A hace X y B no se entera".
 
 | Síntoma | Causa |
 |---|---|

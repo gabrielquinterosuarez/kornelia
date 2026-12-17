@@ -52,11 +52,11 @@ Este es el mejor argumento concreto de D22 —las dos arquitecturas siempre en v
 | Invalidar la [[Cache|caché]] | Una escritura a un registro y esperar. | Un comando en el anillo, más uno de sincronización. |
 | Qué se enteró de lo que negó | Registros de fault. | Una **cola de eventos** en memoria. |
 | Dónde lo dice la máquina | Tabla `DMAR` de [[ACPI]]. | Tabla `IORT` de ACPI, o el [[Device-tree|device tree]]. |
-| En este repo | `kernel-x86_64/src/iommu.rs:302#pub unsafe fn install` | `kernel-aarch64/src/smmu.rs:621#pub unsafe fn install` |
+| En este repo | `kernel-x86_64/src/iommu.rs:302#pub unsafe fn install` | `kernel-aarch64/src/smmu.rs:629#pub unsafe fn install` |
 
 Un detalle del lado de ARM que no es un capricho: se usa la traducción de **etapa 2**, la que existe para virtualizar. No porque haya máquinas virtuales, sino porque es la única de las dos etapas cuya entrada de stream lleva **directo** la raíz de las tablas del aparato, sin un descriptor de contexto en el medio.
 
-Y las dos tablas se parten en niveles por la misma razón: en una sola pieza habría que reservar espacio para cada aparato que la máquina **pueda nombrar** —megabytes— en una máquina que suele tener tres (`kernel-aarch64/src/smmu.rs:189#struct StreamL1`).
+Y las dos tablas se parten en niveles por la misma razón: en una sola pieza habría que reservar espacio para cada aparato que la máquina **pueda nombrar** —megabytes— en una máquina que suele tener tres (`kernel-aarch64/src/smmu.rs:176#struct Unit`).
 
 ## Cómo lo hace Linux
 
@@ -82,7 +82,7 @@ El código vive en `drivers/iommu/intel/iommu.c` y `drivers/iommu/arm/arm-smmu-v
 |---|---|
 | **Decisiones** | D8 (IOMMU encendido por defecto), D22 (las dos arquitecturas desde el primer commit) |
 | **El verbo** | `dma.allow {device, handle}`; el estado se mira con `describe {what:["iommu"]}` |
-| **Dónde vive** | `kernel-x86_64/src/iommu.rs:302#pub unsafe fn install` · `kernel-aarch64/src/smmu.rs:621#pub unsafe fn install` · `kernel-core/src/protocol.rs:670#if q.iommu` |
+| **Dónde vive** | `kernel-x86_64/src/iommu.rs:302#pub unsafe fn install` · `kernel-aarch64/src/smmu.rs:629#pub unsafe fn install` · `kernel-core/src/protocol.rs:685#if q.iommu` |
 
 **Arranca encendido y vacío.** Vacío quiere decir que cada entrada dice "no presente" y que **ningún aparato llega a ninguna parte**. Es el punto de partida contra el cual `dma.allow` significa algo: si el estado inicial fuera "todo pasa", declarar no agregaría información.
 
