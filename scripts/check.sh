@@ -565,6 +565,12 @@ if [ "${SKIP_QEMU:-0}" != "1" ] && command -v python3 >/dev/null; then
     # Un IOMMU con tres niveles de tablas en vez de cuatro: negaba todo.
     IOMMU_BITS=39 odd x86_64-iommu39 --arch x86_64 --dma
     closed "dma: ok" || bad "x86_64 con un IOMMU de tres niveles no hace DMA"
+    # Y uno de ARM que solo traduce en etapa 1, que es como lo arma el QEMU de CI: el
+    # kernel exigia la otra, y sin eso no hay disco ni red.
+    odd aarch64-smmu-stage1 --arch aarch64 --qemu "-machine type=virt-8.2" --dma --nvme --msi
+    for expected in "dma: ok" "nvme: ok" "msi: ok"; do
+        closed "$expected" || { bad "aarch64 con un SMMU de etapa 1 no cierra: $expected"; hint "FALLA:" 6; }
+    done
     # Un firmware que entrega en EL2, como muchas placas: moria sin decir nada.
     odd aarch64-el2 --arch aarch64 --qemu "-machine virtualization=on" --cores --dma
     closed "nucleos: ok (3 arrancados)" || bad "aarch64 desde EL2 no arranca los otros nucleos"

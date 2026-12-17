@@ -19,10 +19,11 @@
 //!   llegar un `StreamID` —en PCIe es el mismo numero que usa el bus, bus,
 //!   dispositivo y funcion juntos— y con el entra a la **tabla de streams**.
 //!   Cada entrada son 64 bytes y describe la traduccion completa de ese aparato.
-//! - **Se usa la traduccion de etapa 2**, la que existe para virtualizar. No es
-//!   porque haya maquinas virtuales: es la unica de las dos etapas cuya entrada
+//! - **Se prefiere la traduccion de etapa 2**, la que existe para virtualizar. No
+//!   es porque haya maquinas virtuales: es la unica de las dos etapas cuya entrada
 //!   de stream lleva **directo** la raiz de las tablas del aparato, sin un
-//!   descriptor de contexto en el medio.
+//!   descriptor de contexto en el medio. Si la maquina no la trae —las dos son
+//!   opcionales— se usa la 1, con ese descriptor.
 //!
 //! # Como queda armado
 //!
@@ -79,6 +80,8 @@ const CR0_CMDQEN: u32 = 1 << 3;
 const CMD_CFGI_STE: u64 = 0x03;
 /// Olvidate de un rango de entradas de stream. Con `range = 31`, de todas.
 const CMD_CFGI_STE_RANGE: u64 = 0x04;
+/// Olvidate del contexto de este aparato, que es lo que se usa en etapa 1.
+const CMD_CFGI_CD_ALL: u64 = 0x06;
 /// Olvidate de las traducciones de este dominio.
 const CMD_TLBI_S12_VMALL: u64 = 0x28;
 /// Olvidate de todas las traducciones.
@@ -149,6 +152,14 @@ impl Shape {
 }
 
 static mut SHAPE: Shape = Shape::new(MAX_BITS);
+
+/// En cual de las dos etapas se traduce.
+///
+/// La etapa 2 es la natural para esto —la entrada del aparato lleva directo la
+/// raiz de sus tablas— y la 1 es la que usa un sistema operativo comun, con un
+/// descriptor en el medio. **Las dos son opcionales**: hay SMMUs que traen una
+/// sola. Con una alcanza, y cual es lo dice la maquina (P4).
+static mut STAGE_1: bool = false;
 
 #[repr(C, align(4096))]
 struct Pages([[u64; 512]; POOL]);
@@ -342,6 +353,11 @@ unsafe fn invalidate(sid: u32) -> Result<(), &'static str> {
     // Con el ultimo campo en cero olvida tambien el descriptor de arriba, que
     // puede haberse armado recien.
     push(CMD_CFGI_STE | ((sid as u64) << 32), 0)?;
+    if STAGE_1 {
+        push(CMD_CFGI_CD_ALL | ((sid as u64) << 32), 0)?;
+        push(CMD_TLBI_NSNH_ALL, 0)?;
+        return sync();
+    }
     let vmid = *entry_for(sid)?.add(2) & 0xFFFF;
     push(CMD_TLBI_S12_VMALL | (vmid << 32), 0)?;
     sync()
@@ -381,6 +397,10 @@ unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
 
     // Bit 0: la entrada vale. Si ya valia, sus tablas son las que ya estaban.
     if *ste & 1 != 0 {
+        if STAGE_1 {
+            let context = (*ste & 0x000F_FFFF_FFFF_FFC0) as *const u64;
+            return Ok(*context.add(1) & 0x000F_FFFF_FFFF_FFF0);
+        }
         return Ok(*ste.add(3) & 0x000F_FFFF_FFFF_FFF0);
     }
 
@@ -390,6 +410,25 @@ unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
     let shape = SHAPE;
     let root = take_pages(shape.root_pages).ok_or("no table pages left")?;
     DOMAINS += 1;
+
+    if STAGE_1 {
+        let Some(context) = take_page() else {
+            give_page(root);
+            return Err("no table pages left");
+        };
+        describe_context(context as *mut u64, root, oas);
+        // Con un solo contexto, leido cacheando y compartido con los nucleos, y la
+        // compartibilidad de cada pedido la pone quien pide.
+        *ste.add(1) = 0b10 | (1 << 2) | (1 << 4) | (3 << 6) | (1 << 44);
+        for i in 2..8 {
+            *ste.add(i) = 0;
+        }
+        publish(ste as u64 + 8, 56);
+        // Vale, y traduce en etapa 1 (0b101).
+        *ste = 1 | (0b101 << 1) | context;
+        publish(ste as u64, 8);
+        return Ok(root);
+    }
 
     // Como se recorren las tablas: cuantos bits de direccion, en que nivel se
     // empieza, y con que atributos las lee el propio SMMU.
@@ -421,6 +460,30 @@ unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
     Ok(root)
 }
 
+/// El descriptor de contexto, que es donde la etapa 1 guarda lo que la otra lleva
+/// en la entrada del aparato.
+unsafe fn describe_context(cd: *mut u64, root: u64, oas: u64) {
+    *cd.add(1) = root & 0x000F_FFFF_FFFF_FFF0;
+    *cd.add(2) = 0;
+    // Que quiere decir cada indice de atributos: el cero memoria comun, el uno
+    // registros de un aparato. Los mismos que usa el CPU.
+    *cd.add(3) = 0x04FF;
+    publish(cd as u64, 64);
+    *cd = (64 - 48)         // direcciones de 48 bits
+        | (1 << 8)          // lee las tablas cacheando
+        | (1 << 10)
+        | (3 << 12)         // y compartidas con los nucleos
+        | (1 << 30)         // la otra mitad del espacio no se usa
+        | (1 << 31)         // vale
+        | (oas << 32)       // cuantos bits de direccion fisica
+        | (1 << 41)         // tablas de 64 bits
+        | (1 << 45)         // lo que niegue, lo anota
+        | (1 << 46)         // y lo aborta
+        | (1 << 47)         // su numero no se comparte con los nucleos
+        | (DOMAINS << 48);
+    publish(cd as u64, 64);
+}
+
 // ---------------------------------------------------------------------------
 // Las tablas de traduccion
 // ---------------------------------------------------------------------------
@@ -439,6 +502,14 @@ const MEMATTR: u64 = 0b1111 << 2;
 /// Registros de otro aparato: sin cachear y en orden. Es lo que hace falta para
 /// que un aparato interrumpa escribiendo en el controlador de interrupciones.
 const MEMATTR_DEVICE: u64 = 0b0001 << 2;
+
+/// Lo mismo, como lo dice la etapa 1: lectura y escritura sin privilegio, que es
+/// como piden los aparatos, y **de este aparato solo** — sin ese bit, la traduccion
+/// vale para todos.
+const S1_RW: u64 = 1 << 6 | 1 << 11;
+/// Y que clase de memoria es, por indice: ver `describe_context`.
+const S1_NORMAL: u64 = 0 << 2;
+const S1_DEVICE: u64 = 1 << 2;
 
 /// Mapea un rango en las tablas de un aparato, de a 4 KiB, o lo saca.
 ///
@@ -486,7 +557,7 @@ unsafe fn map(
             // Identity map: el aparato ve las mismas direcciones que el agente
             // (D12), asi que no hay un segundo sistema de coordenadas al escribir
             // un driver.
-            *leaf = if allow { addr | IS_TABLE | AF | SHAREABLE | S2AP_RW | attributes } else { 0 };
+            *leaf = if allow { addr | IS_TABLE | AF | SHAREABLE | attributes } else { 0 };
             publish(leaf as u64, 8);
 
             // Y las tablas que quedaron sin nada vuelven al pozo. Se mira al
@@ -554,9 +625,11 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
     // Suponerlo seria escribir registros que quiza no existen y creer que
     // anduvo (P4).
     let idr0 = read32(IDR0);
-    if idr0 & 1 == 0 {
-        return Err("this SMMU has no stage 2 translation");
-    }
+    STAGE_1 = match idr0 & 0b11 {
+        0b00 => return Err("this SMMU translates in neither stage"),
+        // El bit 0 es la etapa 2. Si esta, es la que se usa.
+        bits => bits & 1 == 0,
+    };
     if (idr0 >> 27) & 0b11 == 0 {
         return Err("this SMMU has no two-level stream table");
     }
@@ -569,7 +642,14 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
     }
     // Cuantos bits de direccion fisica maneja, y con eso la forma de las tablas.
     const WIDTHS: [u32; 8] = [32, 36, 40, 42, 44, 48, 52, 56];
-    SHAPE = Shape::new(WIDTHS[(read32(IDR5) & 0b111) as usize].min(MAX_BITS));
+    let width = WIDTHS[(read32(IDR5) & 0b111) as usize];
+    SHAPE = if STAGE_1 {
+        // Aca la entrada siempre puede ser de 48 bits, maneje los que maneje la
+        // salida: lo que no puede es pedir mas arriba de eso.
+        Shape { bits: width.min(48), levels: 4, root_pages: 1 }
+    } else {
+        Shape::new(width.min(MAX_BITS))
+    };
 
     // Apagado para configurarlo, y sin errores viejos colgando: el firmware
     // pudo haberlo usado para leer el disco.
@@ -639,9 +719,12 @@ pub unsafe fn set_access(
 
     // Si lo que hay ahi son registros y no memoria, se llega de otra forma.
     let claim = kernel_core::claims::all().find(|c| c.start <= start && start < c.end());
-    let attributes = match claim.map(|c| c.kind) {
-        Some(Kind::Mmio | Kind::Unreported) => MEMATTR_DEVICE,
-        _ => MEMATTR,
+    let registers = matches!(claim.map(|c| c.kind), Some(Kind::Mmio | Kind::Unreported));
+    let attributes = match (STAGE_1, registers) {
+        (false, false) => S2AP_RW | MEMATTR,
+        (false, true) => S2AP_RW | MEMATTR_DEVICE,
+        (true, false) => S1_RW | S1_NORMAL,
+        (true, true) => S1_RW | S1_DEVICE,
     };
 
     let oas = (read32(IDR5) & 0b111).min(5) as u64;

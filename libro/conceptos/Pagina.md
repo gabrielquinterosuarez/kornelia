@@ -96,7 +96,7 @@ El segundo es el que da sorpresas: la promoción cuesta compactar, y compactar f
 ## Cómo se ve roto
 
 > [!danger] Una alineación mayor que la página es una promesa que el cargador no cumple
-> `#[repr(align(8192))]` deja el símbolo alineado **adentro de la imagen**, pero [[UEFI]] carga la imagen en una dirección alineada a 4 KiB, y ahí una alineación de 8 KiB se pierde. Lo caro no es que la estructura quede desalineada: es que **el compilador le cree al `align`** y, dando por cierto que los bits de abajo son cero, simplifique las máscaras con las que se arma la dirección. El síntoma fue un SMMU leyendo ceros una página más abajo de donde habíamos escrito, que no se parece en nada a la causa. La salida es pedir el doble de lugar y alinear **a mano en runtime**, para que la dirección sea un dato y no una suposición: `kernel-aarch64/src/smmu.rs:178#struct StreamL1` y `kernel-aarch64/src/smmu.rs:184#static mut STRTAB`. Ver [[Pagina]].
+> `#[repr(align(8192))]` deja el símbolo alineado **adentro de la imagen**, pero [[UEFI]] carga la imagen en una dirección alineada a 4 KiB, y ahí una alineación de 8 KiB se pierde. Lo caro no es que la estructura quede desalineada: es que **el compilador le cree al `align`** y, dando por cierto que los bits de abajo son cero, simplifique las máscaras con las que se arma la dirección. El síntoma fue un SMMU leyendo ceros una página más abajo de donde habíamos escrito, que no se parece en nada a la causa. La salida es pedir el doble de lugar y alinear **a mano en runtime**, para que la dirección sea un dato y no una suposición: `kernel-aarch64/src/smmu.rs:189#struct StreamL1` y `kernel-aarch64/src/smmu.rs:195#static mut STRTAB`. Ver [[Pagina]].
 
 | Síntoma | Causa |
 |---|---|

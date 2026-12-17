@@ -87,7 +87,7 @@ en presente porque es lo que se encontró, no lo que hay. Las pruebas que lo sos
 | # | Qué pasa | Dónde | Certeza |
 |---|---|---|---|
 | 49 | **La prueba de `exec` no está vigilada.** Se busca `exec: ok`, y `handler durante exec: ok` también lo contiene. | `check.sh` | LEÍDO |
-| 50 | **CI nunca dio verde:** las dos corridas que hay fallaron en el portón (2026-09-15). Reproducido en un Ubuntu 24.04: el QEMU de ahí arma el IOMMU de Intel con tres niveles de tablas, el kernel suponía cuatro, y **todo** DMA se negaba. | `iommu.rs` | PROBADO |
+| 50 | **CI nunca dio verde:** las dos corridas que hay fallaron en el portón (2026-09-15). Reproducido en un Ubuntu 24.04: el QEMU de ahí arma el IOMMU de Intel con tres niveles de tablas, el kernel suponía cuatro, y **todo** DMA se negaba. En ARM pasaba otro tanto: ese QEMU arma un SMMU que sólo traduce en etapa 1, y el kernel exigía la 2. | `iommu.rs`, `smmu.rs` | PROBADO |
 | 51 | **La primera falla corta el portón** y tapa las demás: un `grep` de diagnóstico sin resultados lo mata por `pipefail`. | `check.sh` | PROBADO |
 | 52 | `irq.install_raw` no lo llama ninguna prueba. | `client.py` | LEÍDO |
 | 53 | La prueba de D29 pasa aunque se borre la regla: otro chequeo rechaza el mismo pedido. | `client.py`, `test_supervised` | LEÍDO |

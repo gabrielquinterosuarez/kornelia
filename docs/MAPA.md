@@ -57,8 +57,8 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 9. **Y aarch64 arranca una vez más sin ACPI**, para que se describa por device
    tree. Ahí se le exige el IOMMU contra un aparato de verdad, que es la prueba
    que usa todo lo que sale de la descripción junto.
-10. **Y máquinas distintas de las de siempre**: con 8 GiB, con un IOMMU de tres niveles, en EL2 y con
-   un GICv3. El kernel andaba en las dos de siempre y no en ninguna de estas.
+10. **Y máquinas distintas de las de siempre**: con 8 GiB, con un IOMMU de tres niveles, con un SMMU de
+   etapa 1, en EL2 y con un GICv3. El kernel andaba en las dos de siempre y no en ninguna de estas.
 
 El paso 6 es el que atrapa lo que importa: que compile no prueba nada. Cada
 prueba del cliente está escrita para **no poder pasar por accidente** — si el

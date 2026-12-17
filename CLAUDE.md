@@ -399,7 +399,7 @@ dos + las bootea en QEMU y les habla el protocolo con `scripts/client.py`, les h
 cargar un programa del disco con el blob compilado, **y
 bootea aarch64 una vez más sin ACPI** para que el device tree no sea una
 intención. Y al final **máquinas distintas de las de siempre**: con 8 GiB, con un
-IOMMU de tres niveles, en EL2, con un GICv3. Cada una de esas no arrancaba o
+IOMMU de tres niveles, con un SMMU de etapa 1, en EL2, con un GICv3. Cada una de esas no arrancaba o
 quedaba muda, y las dos de siempre no lo mostraban.
 Corrélo antes de commitear; CI corre exactamente ese script.
 
@@ -481,7 +481,8 @@ Están acá para no volver a pagarlos:
 - **Las dos máquinas de prueba eran siempre las mismas dos.** CI nunca dio verde y
   nadie sabía por qué: el QEMU de esa distribución arma el IOMMU con tres niveles de
   tablas y el de acá con cuatro, y el kernel daba cuatro por sentado sin preguntar.
-  Ahí **todo** DMA se negaba, declarado o no. Lo mismo con el disco en el bus cero,
+  Ahí **todo** DMA se negaba, declarado o no. Y en ARM, lo mismo con otra cosa: ese
+  SMMU traduce sólo en etapa 1 y el kernel exigía la 2. Igual con el disco en el bus cero,
   con menos de 4 GiB de RAM, con EL1. Que ande en las dos arquitecturas no alcanza si
   siempre es la misma máquina de cada una.
 - **Lo que hay al volver a entrar al kernel no lo puso el kernel.** El código sin
@@ -584,6 +585,9 @@ Están acá para no volver a pagarlos:
   silicio compara lo que se le escribe contra lo que había. Pedirle "tomate la
   tabla raíz" sin arrastrar el estado **apaga la traducción de paso**, y el
   síntoma es que todo pasa — o sea que se ve como si anduviera.
+- **"Todavía no pasó" se ve igual que "lo bloquearon".** La prueba del IOMMU esperaba
+  doscientas preguntas a que el aparato terminara; al volverse más rápido el kernel, las
+  doscientas entraban antes del DMA. Toda espera va en tiempo, y si se agota es una falla.
 - **Una prueba que pasa porque no pasa nada.** El IOMMU "bloqueando" y el DMA no
   ocurriendo se ven idénticos desde afuera. Antes de creerle a un bloqueo hay
   que comprobar que la cosa bloqueada ocurre: se bootea sin IOMMU y se mira.

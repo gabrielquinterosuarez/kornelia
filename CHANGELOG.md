@@ -48,8 +48,9 @@ No es el kernel (D4): usa sólo los once verbos.
 - **Se auditó todo el código** y se arregló lo que salió: sesenta cosas, en
   [`docs/AUDITORIA.md`](docs/AUDITORIA.md). Once dejaban la máquina muda, algunas desde
   código sin privilegio.
-- Arranca con **más de 4 GiB de RAM**, desde **EL2**, y con un IOMMU de **tres
-  niveles** — que es lo que tenía a CI en rojo desde el principio.
+- Arranca con **más de 4 GiB de RAM**, desde **EL2**, con un IOMMU de **tres
+  niveles**, y con un SMMU que sólo traduce en **etapa 1** — que es lo que tenía a CI
+  en rojo desde el principio.
 
 ### Sobre la estabilidad
 

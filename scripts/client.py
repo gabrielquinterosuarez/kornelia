@@ -5057,12 +5057,20 @@ def test_dma(proc, timeout, arch):
         # pedidos cualquiera, y funcionaba hasta que la prueba se hizo un poco
         # mas lenta: una espera medida en "un rato" es una prueba que falla o
         # pasa por motivos que no tienen que ver con lo que prueba.
-        for _ in range(200):
+        #
+        # Y con un tope en **tiempo**: el aparato tarda un decimo de segundo, y
+        # doscientas preguntas a un kernel rapido se hacen antes. Ahi la memoria
+        # estaba intacta porque todavia no habia pasado nada, y la prueba del
+        # bloqueo pasaba sin que nadie hubiera bloqueado nada.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
             ok, r = ask_verb(113, "mem.read",
                              {"handle": win["handle"], "off": EDU_DMA_CMD,
                               "len": 8, "width": 8})
             if not ok or not int.from_bytes(r["bytes"], "little") & EDU_DMA_START:
                 break
+        else:
+            failures.append(f"{label}: el aparato no termino su DMA")
         ok, r = ask_verb(114, "mem.read", {"handle": handle, "off": 0, "len": 8})
         return r["bytes"] if ok else None
 
