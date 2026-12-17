@@ -370,16 +370,21 @@ por instrucción contra `clang`: en aarch64 los bytes son idénticos, y en x86_6
 significan lo mismo con codificaciones más largas — los saltos van de tamaño
 fijo **a propósito**, para que las etiquetas no se muevan entre las dos pasadas.
 
-**Ojo: del blob sigue estando el mecanismo, no el contenido.** No hay un
-`blob.bin` en el repo — el único blob que existe es el de prueba que genera
-`client.py`. Los dos drivers que nombran D19 y D20 **ya existen** (NVMe y red,
-los dos con los once verbos), pero viven en Python del lado del cliente. Lo que
-falta es mudarlos adentro del blob: la lógica ya está probada de punta a punta y
-lo único que cambia es quién consigue los recursos.
+**Y el blob ya es el cargador de D19.** Adentro de `blob/` hay un driver de NVMe
+compilado que hace todo el camino: recorre el bus, encuentra el controlador por su
+clase, lo resetea, le arma las colas, le declara el DMA, lee la cabecera del bloque
+cero, comprueba versión y suma, trae el payload y salta. La prueba es que aparezca
+`0xc0ffee`: ese número lo deja **el programa que estaba en el disco**, y el blob no
+lo tiene adentro. El blob sólo lee; el que graba el disco es `client.py`.
+
+Lo que sigue viviendo en Python, del lado del cliente, es **la red**: el driver de la
+placa y el transporte de D5. Y no hay un `blob.bin` en el repo, a propósito: es
+reemplazable (D20) y se compila con `./scripts/build-blob.sh`.
 
 El portón es `./scripts/check.sh`: frontera + idioma + **las citas del libro** +
 los tests + compila las
-dos + las bootea en QEMU y les habla el protocolo con `scripts/client.py`, **y
+dos + las bootea en QEMU y les habla el protocolo con `scripts/client.py`, les hace
+cargar un programa del disco con el blob compilado, **y
 bootea aarch64 una vez más sin ACPI** para que el device tree no sea una
 intención.
 Corrélo antes de commitear; CI corre exactamente ese script.
@@ -391,30 +396,29 @@ otra, ni ninguna deuda abierta** (§7 de `docs/DISENO.md` está entera en resuel
 Las preguntas abiertas siguen en §8. Lo que sigue son cosas que ninguna deuda
 cubría todavía:
 
-1. **Mudar los dos drivers al blob.** NVMe y red andan y están probados de punta a
-   punta, pero viven en Python del lado del cliente. D19 y D20 los quieren
-   compilados adentro de `blob.bin`, que es lo que haría que una máquina arranque
-   con red **sin que haya nadie del otro lado del cable**. La lógica no cambia:
-   cambia quién consigue los recursos.
+1. **Llevar la red al payload que el blob trae del disco.** Es lo que haría que una
+   máquina arranque con red **sin que haya nadie del otro lado del cable**. El disco ya
+   está (D19): el blob es un cargador, así que la red va en el payload y no en el blob.
+   El payload que se prueba hoy son unos bytes que dejan `0xc0ffee`; falta uno compilado,
+   y le caben las mismas reglas que al blob (sin GOT, sin `.bss`).
 
-   **El andamiaje ya está**: `blob/` compila a binario plano en las dos
-   arquitecturas y le habla al kernel por la ventanilla, con un escritor de CBOR
-   propio. Lo que falta es el contenido. El orden que conviene es el que dice
-   D19 — **NVMe primero**, porque con eso el blob es un *cargador* y trae del
-   disco un payload tan grande como haga falta; la red va ahí adentro, no en el
-   blob. Y ojo con la regla de la GOT: donde el compilador quiera un `memcpy`,
-   el enlazador corta la compilación.
-2. **El buzón entrega bytes, no mensajes, y por ahora eso lo paga el agente.** El
+   **El driver de la placa es una traducción; el transporte no del todo.** Hoy la
+   cabecera de las respuestas la arma el cliente una vez sola, así que el bucle ya sabe a
+   quién contestarle. Sin cliente, la máquina tiene que responder ARP y sacar de cada
+   pedido a quién contestarle. Queda por decidir de dónde sale su dirección IP.
+2. **Correrlo en una máquina de verdad.** Todo lo que dice este archivo está comprobado en
+   QEMU y nada en silicio.
+3. **El buzón entrega bytes, no mensajes, y por ahora eso lo paga el agente.** El
    transporte no puede saber dónde termina una respuesta sin decodificar CBOR, así
    que es un caño y quien arma los mensajes son las puntas. Anda, y para el cliente
    es invisible. Si algún día molesta, la salida no es que el agente decodifique:
    es que el acuerdo de D28 publique un largo — y eso es cambiarle la superficie al
    kernel, así que no se hace sin un motivo que hoy no está.
-3. **Un aparato PCIe ya puede interrumpir al agente** (`irq.install {msi:true}`): los aparatos
+4. **Un aparato PCIe ya puede interrumpir al agente** (`irq.install {msi:true}`): los aparatos
    de hoy no tienen cable, escriben un dato en una dirección. Lo que **no** está es el camino
    viejo (INTx), y no es olvido: saber qué cable le toca a un aparato pide interpretar AML, un
    lenguaje entero adentro de ACPI. MSI lo hace innecesario.
-2. **El segundo escalón para cortar un núcleo no se puede hacer en esta máquina, y ahora se
+5. **El segundo escalón para cortar un núcleo no se puede hacer en esta máquina, y ahora se
    sabe por qué.** En x86_64 está: el NMI corta hasta al que hizo `cli`. En ARM sería el FIQ
    —`msr daifset, #2` no lo tapa— y para eso hace falta dejar el timbre del corte en el
    **Grupo 0** del GIC (que es el único que se puede entregar como FIQ) y mover **todo lo

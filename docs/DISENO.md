@@ -6,7 +6,7 @@ propias, capturan los faults como datos, y **los once verbos andan**: el agente 
 memoria, sube código máquina, lo corre, arranca los otros núcleos y les manda trabajo, y
 declara qué puede tocar cada aparato por DMA. El IOMMU está **en las dos**: VT-d en
 x86_64, SMMUv3 en aarch64.
-**Última actualización:** 2026-09-01
+**Última actualización:** 2026-12-16
 
 ---
 
@@ -56,7 +56,7 @@ cuando el operador deja de ser una persona.
 | D16 | **`describe` es consultable, no un volcado fijo.** El cliente pide la profundidad que quiere. | Un agente potente quiere latencias NUMA y estructura del TLB; un cliente simple quiere una lista corta. Volcar todo ahoga al chico, resumir le saca información al grande. El kernel no adivina a quién le habla. |
 | D17 | **El UART nunca se abandona.** El transporte que escribe el agente se *agrega*: el kernel escucha por ambos y responde por donde le llegó el pedido. | Un cordón que se puede cortar no era un cordón. Costo casi nulo (un `if` más en el bucle). Si el driver de red del agente se muere a las 3 AM, la máquina sigue contestando por serie — justo cuando más se necesita. La alternativa (que el kernel *juzgue* si el canal nuevo anda) sería una heurística adivinando intención. |
 | D18 | **Hay persistencia a través del reinicio: el firmware carga un blob junto al kernel.** El kernel salta a él antes de escuchar el UART, con una ventana de rescate por serie para desactivarlo. | El kernel sigue con cero drivers: el que lee el disco es el firmware UEFI, que ya existe y corre antes que nosotros. Sin esto, un corte de luz deja la máquina muda hasta que alguien llegue por cable — fatal para un nodo remoto. Específico de UEFI: en ARM/RISC-V embebido el equivalente es la ROM de arranque (columna "por arquitectura"). |
-| D19 | **El blob es un cargador, no el payload completo.** Unos KB con el driver de NVMe y "leé el resto desde el bloque tal". | Disuelve el tope de 4 GB de FAT32 en el ESP, y el arranque sigue siendo rápido (NVMe lee a GB/s). **Andando de punta a punta, del lado del agente.** El driver de NVMe existe y usa **sólo los once verbos**: encuentra el controlador por su clase (`01.08.02`, no por fabricante), reclama su ventana, lo resetea, le arma las colas, declara el DMA, y lee. El formato en disco es el más chico posible: una cabecera en el bloque 0 con firma, versión, tamaño, punto de entrada y una suma, y el payload a continuación. Sin sistema de archivos, y no es carencia — un cargador que entiende FAT32 es mucho más grande que uno que lee bloques por número, y el payload lo escribe el mismo que escribe el cargador. Se comprueba con la única prueba que vale: se pone código de verdad en el disco, el cargador lo trae **por DMA directo a memoria del agente**, verifica la suma, salta, y el código deja `0xc0ffee`. Lo que falta es mudarlo de Python a código máquina dentro del blob: la lógica ya está probada y lo único que cambia es quién consigue los recursos. |
+| D19 | **El blob es un cargador, no el payload completo.** Unos KB con el driver de NVMe y "leé el resto desde el bloque tal". | Disuelve el tope de 4 GB de FAT32 en el ESP, y el arranque sigue siendo rápido (NVMe lee a GB/s). **Andando de punta a punta, y compilado adentro del blob** (`blob/src/nvme.rs`). El driver de NVMe usa **sólo los once verbos**: encuentra el controlador por su clase (`01.08.02`, no por fabricante), reclama su ventana, lo resetea, le arma las colas, declara el DMA, y lee. El formato en disco es el más chico posible: una cabecera en el bloque 0 con firma, versión, tamaño, punto de entrada y una suma, y el payload a continuación. Sin sistema de archivos, y no es carencia — un cargador que entiende FAT32 es mucho más grande que uno que lee bloques por número, y el payload lo escribe el mismo que escribe el cargador. Se comprueba con la única prueba que vale: se pone código de verdad en el disco, el cargador lo trae **por DMA directo a memoria del agente**, verifica la suma, salta, y el código deja `0xc0ffee`. Se escribió primero en Python del lado del cliente, donde sigue estando —es el que graba el disco—, y después se mudó al blob. |
 | D20 | **Separación kernel / distribución.** `kernel.efi` (cero drivers, nunca cambia) y `blob.bin` (espacio del agente por defecto: driver de red, driver de NVMe, cargador) — reemplazable, borrable, ignorable. | El blob no es el kernel: es código del agente pre-armado, exactamente lo que hubiera subido él. No contradice D4. Sin esto, lo primero que hace cualquier agente son 15 minutos subiendo un driver de red por serie, cada vez. El blob por defecto trae drivers para una lista conocida (virtio-net, Intel comunes); fuera de la lista, se cae al UART. La lista crece con el tiempo. |
 | D21 | **Sin nombre propio por ahora.** La especificación usa los términos técnicos: **kernel** (`kernel.efi`) y **blob** (`blob.bin`). | El nombre es una decisión de marketing y no bloquea nada técnico. Ponerlo ahora obligaría a renombrar todo si cambia. |
 | D22 | **Las dos arquitecturas arrancan en verde desde el primer commit.** x86_64 y aarch64, ambas en QEMU. No "ARM más adelante". | Además de portabilidad, es **corrección**: x86 tiene modelo de memoria fuerte y esconde barreras faltantes; ARM reordena. Código con bugs de concurrencia anda perfecto en x86 y se rompe en ARM. Con núcleos aislados, handlers de interrupción y ring buffers compartidos, esa es justo la clase de bug que vamos a tener — y no se puede encontrar probando solo en x86. |
@@ -139,12 +139,12 @@ Lo que sí existe:
 
 | Pieza | Estado |
 |---|---|
-| Arranque UEFI en x86_64 y aarch64 | Andando. ~20 KB por kernel. |
+| Arranque UEFI en x86_64 y aarch64 | Andando. ~105 KB por kernel. |
 | Cordón umbilical (UART) — **entrada y salida** | 16550 por puertos de E/S en x86, PL011 por MMIO en ARM. La lectura no bloquea (D17: hay que poder escuchar dos canales). |
 | `ExitBootServices` (D25) | Andando. El kernel toma la máquina en el arranque, con reintento si el mapa se movió. |
 | **Mapa de memoria físico real** | Andando en las dos arquitecturas. Se captura de UEFI y se normaliza al vocabulario de `kernel-core` (D24), incluida la **cacheabilidad que informa el firmware** región por región, que el mapeo prefiere a deducirla de la clase. |
-| El trait `Platform` | Cinco miembros: `ARCH`, `uart_write_byte`, `uart_read_byte`, `park`, `machine`. |
-| `scripts/check.sh` | El portón: frontera + idioma + 102 tests + compila las dos + **las bootea en QEMU** y les habla el protocolo, más una corrida extra de aarch64 **sin ACPI** para ejercitar el device tree. Probado que falla cuando debe. |
+| El trait `Platform` | Andando. Es todo lo que una arquitectura tiene que proveer: `kernel-core/src/platform.rs`. Empezó con cinco miembros y creció con los verbos; la lista no se copia acá porque se pudre. |
+| `scripts/check.sh` | El portón: frontera + idioma + las citas del libro + los tests + compila las dos + **las bootea en QEMU** y les habla el protocolo, les hace cargar un programa del disco con el blob compilado, más una corrida extra de aarch64 **sin ACPI** para ejercitar el device tree. Probado que falla cuando debe. |
 | CI (`.github/workflows/ci.yml`) | Llama al mismo portón, para que no haya chequeos que solo existan en una de las dos partes. |
 | **El protocolo CBOR** (D6) | Andando. Escrito a mano, sin dependencias; verificado contra los vectores canónicos del RFC 8949. |
 | **`describe`** | Andando: sirve `memory`, `tables`, `claims`, `cpus`, `interrupts` y `pcie`. Sin argumentos devuelve el índice, no un volcado (D16). |
@@ -154,8 +154,9 @@ Lo que sí existe:
 
 **Y desde que existe `blob/`, el blob se compila.** Es un crate `no_std` que sale a binario plano para las dos arquitecturas (`./scripts/build-blob.sh`), con la entrada en el byte cero y sin ningún envoltorio, que es lo único que el kernel sabe cargar. Eso es lo que faltaba para que ahí adentro pueda entrar un driver: el blob de bytes escritos a mano alcanzaba para probar el mecanismo y no para nada más. **La restricción que impone es que no puede haber GOT** — la tabla de direcciones que normalmente rellena un enlazador dinámico, que acá no existe: queda con las direcciones de tiempo de enlace y el blob salta a cualquier lado. Aparece cuando el código llama a un símbolo global, que en la práctica quiere decir `memset`/`memcpy`, los que el compilador inventa solo al ver una copia o una inicialización grande. Lo hace cumplir el enlazador (`ASSERT` en `blob/blob.ld`), así que es un error de compilación y no una máquina que no arranca.
 
-**Del blob está el mecanismo, no el contenido.** No hay un `blob.bin` en el repo: el único blob que existe es el de prueba que genera `client.py`, que le pide memoria al kernel para demostrar que la ventanilla anda. **Los dos drivers que nombran D19 y D20 sí existen** —NVMe y red, los dos escritos con los once verbos y del lado del agente, en `client.py`— pero todavía viven en Python del lado del cliente, no compilados adentro de un blob. Lo que falta es mudarlos: la lógica ya está probada de punta a punta y lo único que cambia es quién consigue los recursos. |
+**Y adentro tiene un driver de NVMe, así que es el cargador de D19.** Encuentra el disco, lee la cabecera del bloque cero, comprueba la suma, trae el payload y salta. Se comprueba en las dos con un programa que no está en la partición: deja `0xc0ffee`, y el blob no tiene ese número adentro. **Lo que falta es la red:** el driver y el transporte siguen en Python del lado del cliente, y su lugar es el payload del disco, no el blob. No hay un `blob.bin` en el repo, a propósito: se compila. |
 | **El transporte rápido** (D5, D17, D28) | **Andando en las dos, y con esto D5 deja de ser una promesa.** El agente tiene driver de red —Intel 82540EM, escrito con los once verbos y nada más— y encima de él un transporte: un bucle de **código máquina propio** que corre en un núcleo que reclamó (D29: ahí manda él) y mueve bytes entre la placa y el buzón que entregó con `listen`. El kernel contesta por el buzón sin enterarse de que del otro lado hay una red (D4). La prueba es la que no admite interpretación: **el pedido no sale por el cable** — sale de un socket del host, cruza la red, y la respuesta vuelve por el mismo camino; el cable sólo arma todo y pregunta después, que es exactamente lo que D17 exige que siga andando. **Y aparece un hecho del diseño que no estaba dicho: el buzón es un flujo de bytes, no una cola de mensajes.** El kernel sabe dónde termina un pedido porque escanea el CBOR a medida que entra; del lado del agente hacer lo mismo sería un decodificador de CBOR en código máquina. Así que el transporte **no interpreta nada** — es un caño, y los mensajes los arman las dos puntas. Un pedido o una respuesta pueden venir partidos en varios datagramas. |
+| **La pantalla** (D5) | Andando en las dos, sólo salida. El firmware entrega el framebuffer dentro de la ventana de D25 y el kernel dibuja ahí los mismos bytes que dice por el cable, sin el CBOR. Es lo que permite ver el arranque en una PC sin puerto serie. Se comprueba leyendo el texto de una foto de la pantalla que saca QEMU. |
 | **Lectura del device tree** | Andando. El otro dialecto en el que una máquina se describe, para las placas que no traen ACPI: núcleos, controlador de interrupciones con su versión, puerto serie con su interrupción, PCIe e IOMMU. Cuál usar no lo elige el kernel — es cuál dejó el firmware. Se comprueba con un blob armado a mano en los tests y booteando con `acpi=off`, donde el portón exige que ande el IOMMU contra un aparato de verdad. |
 | **Permiso de memoria** (D27) | Andando en las dos. `mem.claim {user: true}` entrega memoria alcanzable sin privilegio, y **lo hace cumplir el hardware**: SMEP en x86_64, el modelo de permisos en aarch64. |
 | **Transición de privilegio** (D27) | Andando en las dos. `exec {mode}` entra a anillo 3 / EL0 y vuelve por una ventanilla —`int 0x80` con `DPL=3`, `svc #0`— cuyos bytes publica `describe`. La pila sale del final del reclamo del agente. **Comprobado por lo que el hardware niega:** apagar las interrupciones desde `supervised` vuelve como fault en vez de dejar la máquina muda. |
@@ -168,12 +169,12 @@ Lo que sí existe:
 | **`core.claim`** | Andando en las dos. PSCI en aarch64; INIT/SIPI más un trampolín de 16→32→64 bits en x86_64. El núcleo nuevo copia las tablas de páginas y la captura de faults, y avisa por un atómico. |
 | **El plazo que declara el agente** | Andando en las dos, **y en cualquier núcleo**. En el del protocolo lo hace cumplir el reloj local; en uno reclamado, el mismo timbre que corta un núcleo colgado — para el agente se ve igual, que es lo que importa. Y de paso las esperas del kernel dejaron de contarse en vueltas: `core.claim` espera medio segundo y `exec {core}` cinco, números que se pueden explicar. El tope en vueltas queda de red para la máquina que no diga a qué ritmo sube su reloj. `exec {deadline_ms}` corta el código si no vuelve en ese tiempo, y devuelve `cancelled`. Es lo que salva **el núcleo del protocolo**: ahí el agente corre `supervised` (D29) así que las interrupciones entran, pero el que tendría que mirar el reloj es justamente el que se colgó. El plazo lo declara el agente, igual que `mode`: el kernel no tiene una opinión sobre cuánto puede tardar su código, y un valor por omisión sería exactamente eso. |
 | **Recuperar un núcleo colgado** | Andando en las dos, **con escalada de dos pasos** igual que Linux: primero el timbre normal —que alcanza para todo lo que no se tapó los oídos, que es casi todo— y después la línea que la máscara común no tapa. En x86_64 ese segundo escalón es el **NMI**, y con eso cae hasta el que hizo `cli`; en aarch64 sería el FIQ y **no se puede en esta máquina**, con el diagnóstico ya cerrado (el detalle está en `CLAUDE.md`): sólo el Grupo 0 se entrega como FIQ, así que el resto tendría que vivir en el Grupo 1 — y una interrupción del Grupo 1 acá queda pendiente pero **no se puede reconocer**, porque `GICC_IAR` devuelve 1022 ("es del otro grupo, leé `GICC_AIAR`") y `GICC_AIAR` lee cero: los registros del otro grupo existen sólo con extensiones de seguridad, y este GIC no las tiene. Sería posible en GICv3, pero eso es un driver nuevo y además se lleva puesto el MSI (GICv3 usa ITS en vez del frame GICv2m). El kernel **publica hasta dónde llega** (`describe {what:["exec"]}` trae `cancel`), así que el agente lo lee en vez de descubrirlo con un núcleo perdido. Andando en las dos. Un `exec` que no vuelve se corta con el mismo timbre que despierta núcleos: desde afuera no se puede desviar la ejecución de otro núcleo, solo pedirle que se desvíe solo, y el handler lo manda **al mismo punto de recuperación que usa un fault**. El corte vuelve como `cancelled`, aparte de `faulted`: el código no hizo nada mal, se lo cortaron. **Y si el código enmascaró las interrupciones no se puede, y el kernel lo dice** (`core-did-not-stop`, y el núcleo queda `lost`) — eso es D29, no un bug: en su núcleo la prioridad la decide el agente, incluido no ser molestado. Linux tampoco puede: en ARM64 su `cpu_kill` no mata, verifica, y avisa si el CPU no murió. |
-| **Devolver un núcleo** | Andando. `release` acepta el handle de un núcleo, y **no lo apaga**: sigue vivo durmiendo en su buzón, así que reclamarlo otra vez no lo arranca de nuevo — la ranura es del núcleo físico para siempre, porque su bucle espera trabajo en *esa*. Lo que cambia es el handle, que nunca se reusa (D14). No se suelta uno con trabajo en curso: sería entregarlo con código de otro dueño adentro. |
+| **Devolver un núcleo** | Andando. `release` acepta el handle de un núcleo, y **no lo apaga**: sigue vivo durmiendo en su buzón, así que reclamarlo otra vez no lo arranca de nuevo — la ranura es del núcleo físico para siempre, porque su bucle espera trabajo en *esa*. Lo que cambia es el handle, que nunca se reusa (D14). Si tiene trabajo en curso, `release` **lo corta primero**; si no se deja cortar, falla y lo dice (`core-did-not-stop`), porque entregarlo sería darlo con código de otro dueño adentro. |
 | **Trabajo en un núcleo reclamado** | Andando en las dos. `exec {core}` deja el pedido en un buzón por núcleo y el núcleo **duerme** hasta que lo despierta un IPI/SGI. Comprobado con código del agente que informa en qué núcleo corre. El del protocolo espera **con los timbres abiertos**, así un handler del agente corre y el cordón se sigue atendiendo mientras dura el trabajo. **Y se puede no esperar** (`wait:false`): el resultado queda en `describe {what:["cores"]}` hasta que se mande otro trabajo, así que sobrevive a la desconexión (D14). |
 | **`exec`** | Andando en las dos, con estado inicial de registros y todo. **El fault vuelve como respuesta, no como muerte** (P5): el handler desvía el regreso al punto de recuperación en vez de detener el núcleo. El agente corre en pila propia y las excepciones en otra, así que ni destruyendo el puntero de pila se lleva la máquina. |
 | **Tablas de páginas propias** (D12) | Andando en las dos. Identity map con páginas de 1 GiB; MMIO no cacheable. La raíz se relee del registro y se verifica contra el mapa. |
 | **Timbre del cable serie** | Andando en las dos. El núcleo duerme entre pedidos en vez de preguntarle al UART byte por byte. APIC + IO-APIC en x86_64, GIC en aarch64. Es la misma maquinaria que va a necesitar `irq.install`. |
-| **Captura de faults** (P5, D7) | Andando en las dos. Causa + crudo + dirección + registros. Autotest de breakpoint en cada arranque. Todavía no viaja por CBOR ni vuelve al agente. |
+| **Captura de faults** (P5, D7) | Andando en las dos. Causa + crudo + dirección + registros. Autotest de breakpoint en cada arranque. Durante un `exec` vuelve al agente por CBOR, como respuesta. |
 | **`dma.allow`** (D8) | Andando en las dos: VT-d en x86_64, SMMUv3 en aarch64. Tablas de traducción por dispositivo, grano de 4 KiB, y el IOMMU **encendido desde el arranque** — sin declarar nada, ningún aparato llega a ninguna parte. Comprobado con un aparato de DMA de verdad en las dos, y lo que niega **queda anotado** por el silicio, así que el agente puede enterarse de que su driver apuntó a donde no debía (P5). |
 
 Verificado el 2026-08-30 contra dos fuentes independientes: el mapa que imprime el kernel en
@@ -240,8 +241,9 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
    IOMMU contra un aparato de verdad — que es la prueba que usa todo lo que sale de la
    descripción junto. Si algo saliera mal del árbol, esa no cierra.
 
-   Lo que sigue faltando: de la MADT solo se sacan núcleos y el controlador; las rutas de
-   interrupción (`irq.install` las va a necesitar) todavía no.
+   De la MADT salen también las interrupciones que la máquina movió de número (`gsi_of`). Lo que
+   no se lee es qué cable le toca a cada aparato PCI: eso pide interpretar AML, y MSI lo hace
+   innecesario.
 4. **~~Seguimos sobre las tablas de páginas del firmware.~~ RESUELTO (D12).** El kernel arma
    las suyas y las carga: identity map con páginas de 1 GiB, tablas en arreglos estáticos —
    o sea dentro de la imagen, en memoria `Kind::Kernel`. El registro raíz (`CR3` / `TTBR0_EL1`)
@@ -318,9 +320,7 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
    diferencia entre núcleos que no se ve hasta que el segundo hace algo que el primero hacía
    gratis.
 
-   **Queda abierto que `exec` en otro núcleo es sincrónico:** el del protocolo espera la
-   respuesta, con tope. Un trabajo más largo que el tope vuelve como `core did not answer` aunque
-   el núcleo esté sano — ver deuda 13.
+   Al principio quedó abierto que `exec` en otro núcleo era sincrónico. Lo cerró la deuda 13.
 
 10. **~~Un test falló una vez y no reprodujo.~~ RESUELTO, y reproducido primero.** Era una
    carrera de verdad: leer la descripción de una máquina —de ACPI o del device tree— escribe en
@@ -361,10 +361,9 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
    código, que solo él puede decidir (D27)—, mientras que `wait` dice cómo quiere la respuesta
    el que pregunta. Ahí el kernel no está eligiendo nada sobre el agente.
 
-   **Lo que queda:** un núcleo cuyo código se colgó queda ocupado. El agente lo ve —`work` dice
-   `running` para siempre— pero no lo puede recuperar. Un bucle infinito no es un fault y el
-   kernel no tiene cómo distinguirlo de un trabajo largo, que es exactamente la razón por la que
-   este verbo dejó de esperar.
+   **Y un núcleo cuyo código se colgó se recupera.** El agente lo ve —`work` dice `running` para
+   siempre— y lo corta con `release`. El kernel no lo hace por su cuenta: un bucle infinito no es
+   un fault y no tiene cómo distinguirlo de un trabajo largo.
 
 14. **~~En aarch64 el SMMUv3 se informa pero no se programa.~~ RESUELTO.** `dma.allow` hace lo
    mismo en las dos arquitecturas, y lo comprueba el mismo aparato de verdad: bloqueado sin
@@ -573,8 +572,8 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
 
 ## 8. Preguntas abiertas
 
-1. **Dónde se publica el código.** Hay repositorio git local desde el Hito 1 (rama `main`).
-   El alojamiento remoto sigue sin definir: repo aparte, no en empujoneducativo.
+1. **~~Dónde se publica el código.~~ CERRADA.** Repositorio aparte en GitHub,
+   `gabrielquinterosuarez/kornelia`, rama `main`.
 2. **Por dónde seguir.** **Los once verbos andan, y ahora enteros en las dos arquitecturas**
    (deuda 14 cerrada). Ya no queda nada que un agente pueda pedir en una y recibir solo en la
    otra, salvo `irq.install_raw`, que en aarch64 no tiene un camino más crudo que ofrecer.
@@ -589,16 +588,17 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
    atendía. Estaba desde que `exec` acepta `core`, y nadie lo veía porque ninguna prueba
    disparaba una interrupción desde otro núcleo.
 
-3. **Si `exec` debe recibir un estado inicial de registros.** La sección 4 lo especifica
-   (`exec(core, handle, off, regs)`) y hoy no lo hace: el código recibe solo su propia
-   dirección. Sumarlo es fácil; la pregunta es qué nombres se aceptan, y ahí manda D3 — tendrían
-   que ser los que informa `describe`, no una lista horneada.
+   Lo que sigue no es el kernel: llevar la red al payload que el blob trae del disco, y correrlo
+   en una máquina de verdad. El detalle está en `CLAUDE.md`, *Lo que sigue*.
+
+3. **~~Si `exec` debe recibir un estado inicial de registros.~~ HECHO** (deuda 6). `exec {regs}`
+   acepta los nombres que informa `describe`, como pedía D3.
 
 4. **~~Leer el device tree.~~ HECHO** (deuda 3). Una placa sin ACPI reporta sus núcleos, sus
    buses y dónde está su propio cable. Y de paso cerró la otra mitad de la deuda 2: la dirección
    del PL011 sale de su fuente legítima en los dos dialectos, y el kernel se muda ahí.
 
-3. **~~Qué del System Table cruza la frontera.~~ CERRADA por D24.** El mapa de memoria *normalizado* es portable;
+5. **~~Qué del System Table cruza la frontera.~~ CERRADA por D24.** El mapa de memoria *normalizado* es portable;
    cómo se obtiene (UEFI vs device tree vs ROM de arranque) no lo es. Se decide con `describe`.
 
 ---
