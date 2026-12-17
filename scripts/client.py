@@ -17,6 +17,7 @@ bien" cuando quiza los dos esten mal de la misma manera.
 """
 
 import argparse
+import base64
 import ipaddress
 import json
 import os
@@ -4858,10 +4859,11 @@ STATUS_FIELDS = [
     ("magic", "8s"), ("state", "I"), ("stop", "I"), ("link", "I"), ("panics", "I"),
     ("mac", "6s"), ("v4_prefix", "B"), ("v6_prefix", "B"), ("v4", "4s"), ("port", "I"),
     ("v6", "16s"), ("local", "16s"), ("received", "Q"), ("sent", "Q"),
-    ("dropped", "Q"), ("heard", "Q"), ("turns", "Q"),
+    ("dropped", "Q"), ("heard", "Q"), ("trusted", "Q"), ("connected", "Q"),
+    ("turns", "Q"),
 ]
 STATUS_FORMAT = "<" + "".join(kind for _, kind in STATUS_FIELDS)
-RESIDENT_RUNNING, RESIDENT_STOPPED = 2, 3
+RESIDENT_RUNNING, RESIDENT_STOPPED, RESIDENT_NO_RANDOMNESS = 2, 3, 6
 
 
 class Resident:
@@ -5019,7 +5021,12 @@ def test_resident(proc, timeout, arch, port, cable):
     if not r.find():
         print("  FALLA: no hay ningun programa atendiendo: mirar que dejo el blob")
         return 1
-    ok, s = r.wait(lambda s: s["state"] == RESIDENT_RUNNING, 10)
+    ok, s = r.wait(lambda s: s["state"] in (RESIDENT_RUNNING, RESIDENT_NO_RANDOMNESS), 10)
+    if ok and s["state"] == RESIDENT_NO_RANDOMNESS:
+        # Es lo que tiene que pasar en una maquina que no tiene de donde sacarlo (D32).
+        check(s["sent"] == 0 and not any(s["mac"]), f"dijo que no, y toco la red igual: {s}")
+        print("\n  residente: no abre sin azar" if not failures else f"  FALLA: {failures[0]}")
+        return 1 if failures else 0
     if not ok:
         print(f"  FALLA: no llego a estar andando: {s}")
         return 1
@@ -5123,6 +5130,152 @@ def test_resident(proc, timeout, arch, port, cable):
             print(f"  FALLA: {f}")
         return 1
     print("  residente: ok")
+    return 0
+
+
+# --- El tunel, contra el WireGuard de Linux (D31) ----------------------------
+
+
+def inside_own_network():
+    """Se vuelve a ejecutar en una red aparte, donde se puede crear un tunel sin ser
+    administrador: ahi adentro no hay nada mas que esto y la maquina emulada.
+    """
+    if os.environ.get("KORNELIA_OWN_NETWORK"):
+        subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+        return
+    os.environ["KORNELIA_OWN_NETWORK"] = "1"
+    os.execvp("unshare", ["unshare", "--map-root-user", "--net", sys.executable, "-u",
+                          *sys.argv])
+
+
+class LinuxTunnel:
+    """Una punta de WireGuard, la que trae el kernel de Linux."""
+    WG = os.environ.get("WG", "wg")
+
+    def __init__(self, name, conf, endpoint, secret=None):
+        self.name = name
+        # El archivo es el que deja `fill-settings.py`, tal cual lo importaria una
+        # persona. Lo unico que cambia es donde esta la maquina, que aca es el puerto que
+        # QEMU le reenvia. `Address` no es de WireGuard sino de quien arma la red.
+        lines = open(conf).read().splitlines()
+        self.address = next(x.split("= ")[1] for x in lines if x.startswith("Address"))
+        kept = []
+        for line in lines:
+            if line.startswith("Address"):
+                continue
+            if line.startswith("Endpoint"):
+                line = f"Endpoint = {endpoint}"
+            if line.startswith("PrivateKey") and secret:
+                line = f"PrivateKey = {secret}"
+            kept.append(line)
+        self.run("ip", "link", "add", name, "type", "wireguard")
+        self.run(self.WG, "setconf", name, "/dev/stdin", text="\n".join(kept) + "\n")
+
+    def run(self, *what, text=None):
+        done = subprocess.run(what, input=text, text=True, capture_output=True)
+        if done.returncode:
+            raise RuntimeError(f"{' '.join(what)}: {done.stderr.strip()}")
+        return done.stdout
+
+    def up(self):
+        self.run("ip", "address", "add", self.address, "dev", self.name)
+        self.run("ip", "link", "set", self.name, "mtu", "1420", "up")
+
+    def down(self):
+        self.run("ip", "link", "del", self.name)
+
+    def shook_hands(self):
+        """Si alguna vez termino de conectarse."""
+        return self.run(self.WG, "show", self.name, "latest-handshakes").split()[1] != "0"
+
+    def ping(self, where, count=3, size=56, seconds=10):
+        """Cuantos volvieron."""
+        done = subprocess.run(["ping", "-n", "-c", str(count), "-i", "0.2", "-s", str(size),
+                               "-M", "do", "-w", str(seconds), str(where)],
+                              capture_output=True, text=True)
+        got = re.search(r"(\d+) received", done.stdout)
+        return int(got.group(1)) if got else 0
+
+
+def test_tunnel(proc, timeout, port, conf, linger):
+    """El WireGuard del kernel de Linux entra, y nadie mas (D31)."""
+    failures = []
+
+    def ask_verb(n, verb, args):
+        resp, _ = ask(proc, [n, verb, args], timeout)
+        _, ok, load = resp
+        return ok, load
+
+    def check(good, why):
+        if not good:
+            failures.append(why)
+        return good
+
+    r = Resident(ask_verb)
+    if not r.find():
+        print("  FALLA: no hay ningun programa atendiendo: mirar que dejo el blob")
+        return 1
+    ok, s = r.wait(lambda s: s["state"] == RESIDENT_RUNNING and any(s["v4"]), 30)
+    if not ok:
+        print(f"  FALLA: no consiguio direccion: {s}")
+        return 1
+    here = f"127.0.0.1:{port}"
+
+    # Primero el que no puede: sabe todo menos tener una clave de la lista. Primero para que
+    # no se pueda confundir con una conexion que ya estaba.
+    stranger = LinuxTunnel("wg1", conf, here, base64.b64encode(os.urandom(32)).decode())
+    stranger.up()
+    machine = ipaddress.ip_interface(stranger.address).network[1]
+    back = stranger.ping(machine, seconds=3)
+    _, s = r.wait(lambda s: s["heard"] > 0, 3)
+    check(s["heard"] > 0, "el que no tiene clave ni llego a golpear: no prueba nada")
+    check(back == 0 and not stranger.shook_hands() and s["trusted"] == 0,
+          "dejo entrar a alguien que no esta en la lista")
+    if not failures:
+        print(f"  alguien sin clave golpeo {s['heard']} veces: no entro y nadie le contesto")
+    stranger.down()
+
+    us = LinuxTunnel("wg0", conf, here)
+    us.up()
+    back = us.ping(machine)
+    _, s = r.wait(lambda s: s["connected"] == 1, 3)
+    if check(back == 3 and us.shook_hands(), f"con clave volvieron {back} pings de 3"):
+        print(f"  el WireGuard de Linux entro, y {machine} contesta adentro del tunel")
+    check(s["connected"] == 1, f"la maquina no cuenta a nadie conectado: {s}")
+    # Lo mas largo que entra: 1420 menos las cabeceras de IP y del ping.
+    check(us.ping(machine, size=1392) == 3, "no vuelve un paquete del largo maximo")
+    check(us.ping(machine, count=200, size=600, seconds=60) == 200, "se pierden paquetes")
+
+    if linger:
+        # Las claves se cambian solas cada dos minutos, y viven tres. Hablando todo el
+        # tiempo no se tiene que notar.
+        until, lost, sent = time.time() + linger, 0, 0
+        while time.time() < until:
+            lost += 5 - us.ping(machine, count=5)
+            sent += 5
+        check(lost == 0, f"en {linger} s se perdieron {lost} de {sent}")
+        print(f"  y {linger} s despues, con las claves cambiadas, sigue: {sent - lost} de {sent}")
+
+    # Un panico corta el tunel, y se tiene que volver a armar sin que nadie haga nada. Le
+    # toca al de este lado notar que no le contestan, y tarda unos quince segundos.
+    r.tell(2)
+    ok, s = r.wait(lambda s: s["panics"] == 1 and s["state"] == RESIDENT_RUNNING
+                   and any(s["v4"]), 30)
+    check(ok, f"no se levanto despues de un panico: {s}")
+    deadline, back = time.time() + 60, 0
+    while not back and time.time() < deadline:
+        back = us.ping(machine, count=5, seconds=2)
+    if check(back > 0, "despues de un panico no se volvio a conectar"):
+        print("  y despues de un panico se vuelve a armar solo")
+
+    ok, d = ask_verb(904, "describe", {"what": ["cable"]})
+    check(ok and d["cable"]["dropped"] == 0, "se perdieron bytes del cable")
+    print()
+    if failures:
+        for f in failures:
+            print(f"  FALLA: {f}")
+        return 1
+    print("  tunel: ok")
     return 0
 
 
@@ -6216,7 +6369,13 @@ def main():
                     help="mira al programa que se quedo atendiendo en su nucleo (D31)")
     ap.add_argument("--own-cable", action="store_true",
                     help="con --resident: ser la otra punta del cable de red")
+    ap.add_argument("--tunnel", metavar="CLIENTE.CONF",
+                    help="entra por el tunel con el WireGuard de Linux (D31)")
+    ap.add_argument("--linger", type=int, default=0, metavar="SEGUNDOS",
+                    help="con --tunnel: quedarse hablando, para ver cambiar las claves")
     args = ap.parse_args()
+    if args.tunnel:
+        inside_own_network()
 
     # El blob de prueba no solo corre: **le pide memoria al kernel** por la
     # ventanilla que recibe al arrancar. Asi las dos mitades se pueden ver desde
@@ -6414,6 +6573,9 @@ def main():
         if args.resident:
             print("\n== un programa atiende por red, y todavia no le abre a nadie (D31) ==")
             rc |= test_resident(proc, args.timeout, args.arch, netport, other_end)
+        if args.tunnel:
+            print("\n== el WireGuard de Linux entra por el tunel (D31) ==")
+            rc |= test_tunnel(proc, args.timeout, netport, args.tunnel, args.linger)
         if args.persist or args.persist_check:
             titulo = ("comprobar que lo grabado sobrevivio al reinicio"
                       if args.persist_check else "grabar un programa en el disco")

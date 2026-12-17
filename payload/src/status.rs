@@ -20,6 +20,8 @@ pub enum State {
     Stopped = 3,
     /// La placa no termino de resetearse, o no tiene direccion propia.
     CardBroken = 4,
+    /// No hay de donde sacar numeros impredecibles, asi que no se abre (D32).
+    NoRandomness = 6,
     /// Entro en panico demasiadas veces seguidas y se rindio.
     GaveUp = 5,
 }
@@ -46,10 +48,20 @@ pub struct Status {
     pub dropped: u64,
     /// Cuantos datagramas llegaron al puerto.
     pub heard: u64,
+    /// Y cuantos eran de alguien con clave.
+    pub trusted: u64,
+    /// Cuantos estan conectados ahora.
+    pub connected: u64,
     /// Sube en cada vuelta: si no se mueve, esta trabado.
     pub turns: u64,
     // Lo que sigue se lo deja `launch.rs` antes de arrancar.
     pub window: u64,
     pub shared: u64,
     pub hz: u64,
+    /// Si `seed` salio de algo impredecible. Cero es que falta, y lo tiene que poner el
+    /// procesador.
+    pub seeded: u64,
+    /// De donde sale todo el azar. El residente la cambia por otra apenas la lee: si
+    /// vuelve a empezar con la misma, repetiria las claves que ya uso.
+    pub seed: [u8; 32],
 }

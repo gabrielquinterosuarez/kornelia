@@ -94,6 +94,13 @@ if [ -n "${SOCKET:-}" ]; then
     QMP=${QMP:-$SOCKET.qmp}
 fi
 
+# De donde saca el firmware numeros impredecibles (D32). NO_RNG=1 arma una maquina que no
+# tiene de donde: ahi lo que los necesita no tiene que arrancar.
+RNG_ARGS=(-device virtio-rng-pci)
+if [ "${NO_RNG:-0}" = "1" ]; then
+    RNG_ARGS=()
+fi
+
 QMP_ARGS=()
 if [ -n "${QMP:-}" ]; then
     rm -f "$QMP"
@@ -156,6 +163,7 @@ exec qemu-system-x86_64 \
     `# nosotros mismos. NETPORT= lo cambia, para correr las dos a la vez.` \
     -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15555}-10.0.2.15:5555}" \
     -device e1000,netdev=net \
+    "${RNG_ARGS[@]}" \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file=target/OVMF_VARS-x86_64.fd \
     -drive format=raw,file=fat:rw:target/esp-x86_64 \

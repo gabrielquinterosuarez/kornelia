@@ -28,6 +28,19 @@ verbs = { path = "../verbs" }
 x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false }
 blake2 = { version = "=0.11.0", default-features = false }
+heapless = { version = "=0.9.4", default-features = false }
+
+# La negociacion de claves de WireGuard es un protocolo de una familia conocida
+# (Noise), y esto la hace entera. Lo que se escribe aca es el formato de los paquetes.
+[dependencies.snow]
+version = "=0.10.3"
+default-features = false
+features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2"]
+
+# Otra implementacion de WireGuard, escrita por otra gente (Cloudflare), para
+# comprobar que del otro lado se entiende. No va en el programa.
+[dev-dependencies]
+boringtun = { version = "=0.7.1", default-features = false }
 
 # La pila de red. Las cuentas de lugares van aca y no en el codigo porque se fijan al
 # compilarla: una direccion IPv4, la local de IPv6, y la que anuncia el router.
@@ -36,6 +49,7 @@ version = "=0.14.0"
 default-features = false
 features = [
     "medium-ethernet",
+    "medium-ip",
     "proto-ipv4",
     "proto-ipv6",
     "proto-ipv6-slaac",

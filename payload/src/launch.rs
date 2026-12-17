@@ -8,7 +8,9 @@
 //! **Despues ya no se puede pedir nada.** La ventanilla por la que se le piden verbos al
 //! kernel se cierra cuando esto termina, asi que la copia tiene que tener todo.
 
-use crate::{e1000, resident, start, status};
+use crate::{e1000, heap, resident, start, status};
+use payload::random::Random;
+use payload::settings::Door;
 use verbs::{kernel, pcie};
 
 /// Que fue lo que no se pudo. Es lo que se ve desde afuera.
@@ -30,7 +32,7 @@ pub enum Failed {
 const PAGE: u64 = 4096;
 
 /// Devuelve donde va a ir contando como le va.
-pub fn launch(base: u64) -> Result<u64, Failed> {
+pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
     let mut k = kernel::Session::<8192>::new();
     k.learn_the_clock();
     if k.hz() == 0 {
@@ -52,7 +54,10 @@ pub fn launch(base: u64) -> Result<u64, Failed> {
     // La copia: el programa, y a continuacion lo que cuenta y su lugar de trabajo.
     let image = start::image_bytes();
     let status_at = image.next_multiple_of(PAGE);
-    let room = status_at + PAGE + (size_of::<resident::Room>() as u64).next_multiple_of(PAGE);
+    let room = status_at
+        + PAGE
+        + (size_of::<resident::Room>() as u64).next_multiple_of(PAGE)
+        + heap::BYTES as u64;
     let home = k.claim_private(room, PAGE).ok_or(Failed::NoMemory)?;
 
     // Por el kernel y no copiando a mano: ese lugar es para correr con privilegio, y el
@@ -70,6 +75,15 @@ pub fn launch(base: u64) -> Result<u64, Failed> {
     first.window = card.window;
     first.shared = shared.start;
     first.hz = k.hz();
+    // El azar, estirado a una semilla. Lo del instalador se mezcla y no cuenta: es lo
+    // mismo en todos los arranques.
+    let mut random = Random::new(door.seed);
+    let mut firmware = [0; 64];
+    if k.randomness(&mut firmware).is_some() {
+        random.stir(&firmware);
+        first.seeded = 1;
+    }
+    first.seed = random.array();
     // SAFETY: es un `repr(C)` de enteros, sin huecos sin inicializar: arranco en cero.
     let bytes = unsafe {
         core::slice::from_raw_parts(

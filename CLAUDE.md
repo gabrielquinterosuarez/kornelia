@@ -31,7 +31,7 @@ líneas. Escribí en español. Los comentarios del código van en español.
 
 ## Decisiones ya tomadas
 
-**31 decisiones (D1–D31) están cerradas en `docs/DISENO.md`, cada una con su
+**32 decisiones (D1–D32) están cerradas en `docs/DISENO.md`, cada una con su
 justificación. No las reabras sin motivo nuevo.** Las más importantes:
 
 - **D1** El agente es externo (cliente), no residente — pero la puerta a residente queda abierta.
@@ -52,6 +52,7 @@ justificación. No las reabras sin motivo nuevo.** Las más importantes:
 - **D27** El agente **declara** si su código corre `supervised` (anillo bajo, no puede colgar la máquina) o `raw` (privilegio completo). El kernel ofrece los dos y no elige (P6): `mode` es obligatorio en `exec`, porque un valor por omisión sería el kernel eligiendo. **Solo cubre `exec`:** un handler de `irq.install` corre siempre privilegiado porque el hardware no entrega interrupciones sin privilegio.
 - **D30** El cable **no se puede cerrar**. La autenticación vive en el transporte que escribe el agente o en dónde está enchufado el cable, no en el kernel: cerrarlo cambiaría seguridad por la posibilidad de perder la máquina para siempre.
 - **D31** Quien entra por red se autentica con **WireGuard**, en el programa del agente (`payload/`) y no en el kernel. Sin clave autorizada la red no se abre. El programa se compila una vez y el instalador escribe las claves en un hueco fijo: instalar no es recompilar. Puede vivir en el disco o ser el `blob.bin` mismo, para no pisar el disco de nadie.
+- **D32** El azar se le pide al firmware en la ventana de D25 y `describe {what:["randomness"]}` lo entrega **una sola vez**. Sin azar del firmware ni del procesador, la red de D31 no se abre.
 - **D26** El serie va **crudo**: `-serial stdio`, nunca `mon:stdio`. El multiplexor se come el `0x01` como escape y por ahí viaja CBOR. Se sale de QEMU con `Ctrl-C`.
 
 ## Superficie del kernel
@@ -445,9 +446,10 @@ cubría todavía:
    **El programa compilado y con bibliotecas ya está** (`payload/`): se relocaliza solo, así
    que a él **no** le caben las reglas del blob (puede tener GOT y `.bss`). Trae el cifrado
    comprobado y el hueco para las claves. **Y la red ya anda**: se copia a un núcleo propio,
-   consigue dirección (IPv4 por DHCP o fija, IPv6 por SLAAC o fija) y escucha un puerto sin
-   contestarle a nadie. Falta, en este orden: el túnel, y recién al final el protocolo — así
-   nunca queda abierto sin clave.
+   consigue dirección (IPv4 por DHCP o fija, IPv6 por SLAAC o fija) y escucha un puerto.
+   **Y tiene puerta:** un túnel WireGuard, por el que ya entra el cliente de Linux y adentro
+   contesta un ping. Falta **el protocolo adentro del túnel**: TCP y el buzón de `listen`.
+   Después, el instalador.
 
    **Cuando el blob termina, la ventanilla se cierra**: la copia que queda en el núcleo no
    puede pedir ningún verbo. Todo —placa, memoria, DMA, núcleo— se pide antes (`launch.rs`).
@@ -737,8 +739,9 @@ SOCKET=/tmp/kornelia.sock ./scripts/run-x86_64.sh &   # el cable sale por un soc
 ./scripts/client.py --net           # el driver de red: un ARP de ida y vuelta
 ./scripts/client.py --udp           # un datagrama del host al agente y la vuelta
 ./scripts/build-payload.sh x86_64   # el programa que atiende solo (D31), y configurarlo:
-./scripts/fill-settings.py target/payload-x86_64.bin /tmp/red.bin --v4 auto --v6 auto --port 5555
-BLOB=/tmp/red.bin ./scripts/client.py --resident     # que direccion consiguio
+./scripts/fill-settings.py target/payload-x86_64.bin /tmp/red.bin --port 5555 --client /tmp/yo.conf
+BLOB=/tmp/red.bin ./scripts/client.py --resident             # que direccion consiguio
+BLOB=/tmp/red.bin ./scripts/client.py --tunnel /tmp/yo.conf  # entrar con el WireGuard de Linux
 ./scripts/client.py --transport     # D5: el kernel contesta el protocolo por red
 ./scripts/client.py --hostile       # todo lo que alguna vez dejo muda la maquina
 ./scripts/client.py --qemu "-m 8G" --memory          # con otra maquina

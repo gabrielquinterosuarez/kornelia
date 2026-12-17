@@ -220,6 +220,11 @@ NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 READERS = {'.rs': rust_code, '.sh': shell_code, '.py': python_code}
 
 
+# Nombres ajenos que se escriben igual en los dos idiomas. Va el nombre entero y no la
+# palabra: `responder` suelto sigue siendo casi siempre espanol.
+BORROWED = {'build_responder'}
+
+
 def check(path):
     reader = READERS.get(path.suffix)
     if reader is None:
@@ -227,6 +232,8 @@ def check(path):
     bad = []
     for line, text in reader(path.read_text()):
         for name in NAME.findall(text):
+            if name in BORROWED:
+                continue
             for word in words(name):
                 if word in FORBIDDEN:
                     bad.append((line, name, word))

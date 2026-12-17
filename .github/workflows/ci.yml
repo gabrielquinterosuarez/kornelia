@@ -24,7 +24,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64
+            qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 wireguard-tools
+          # El porton prueba el tunel contra el WireGuard de Linux en una red aparte, y
+          # Ubuntu no deja armarla sin ser administrador salvo que se le diga.
+          sudo modprobe wireguard
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Porton
         run: ./scripts/check.sh

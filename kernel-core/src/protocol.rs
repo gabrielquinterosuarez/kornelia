@@ -410,6 +410,8 @@ struct Sections {
     cable: bool,
     /// La pantalla, si la maquina tiene una (D5).
     screen: bool,
+    /// El azar que trajo el firmware. **Pedirlo lo gasta** (D32).
+    randomness: bool,
     /// Si no vino la clave `what`, se devuelve el indice (D16).
     index: bool,
 }
@@ -452,6 +454,7 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
                     Some("clock") => q.clock = true,
                     Some("cable") => q.cable = true,
                     Some("screen") => q.screen = true,
+                    Some("randomness") => q.randomness = true,
                     // Contestar solo con lo que se reconocio, callado, seria
                     // mentir por omision.
                     Some(_) => return reply_error(p, id, "unknown section in what"),
@@ -486,7 +489,7 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
             sections += 1;
         }
         for extra in [q.cpus, q.interrupts, q.pcie, q.cores, q.channel, q.handlers,
-                      q.exec, q.iommu, q.clock, q.cable, q.screen] {
+                      q.exec, q.iommu, q.clock, q.cable, q.screen, q.randomness] {
             if extra {
                 sections += 1;
             }
@@ -678,6 +681,16 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
             w.text("cable");
             write_cable(&mut w);
         }
+        if q.randomness {
+            w.text("randomness");
+            match m.randomness.and_then(|pool| pool.take()) {
+                Some(mut bytes) => {
+                    w.bytes(&bytes);
+                    crate::randomness::forget(&mut bytes);
+                }
+                None => w.null(),
+            }
+        }
         if q.exec {
             w.text("exec");
             write_exec::<P>(p, &mut w);
@@ -770,6 +783,11 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
         // una respuesta que no va a llegar nunca.
         None => reply_error(p, id, "response too large"),
     }
+    if q.randomness {
+        // Entregarlos una sola vez no sirve si queda una copia en el buffer.
+        // SAFETY: la respuesta ya salio, y este nucleo es el unico que lo usa.
+        crate::randomness::forget(unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) });
+    }
 }
 
 /// El indice: que hay para pedir, y cuanto de cada cosa.
@@ -780,7 +798,7 @@ fn write_index(
     arch: &str,
     clock: Option<crate::platform::Clock>,
 ) {
-    w.map(16);
+    w.map(17);
 
     w.text("arch");
     w.text(arch);
@@ -798,7 +816,7 @@ fn write_index(
     }
 
     w.text("sections");
-    w.array(14);
+    w.array(15);
     w.text("memory");
     w.text("tables");
     w.text("claims");
@@ -813,6 +831,11 @@ fn write_index(
     w.text("clock");
     w.text("cable");
     w.text("screen");
+    w.text("randomness");
+
+    // Si queda por entregar. El indice no lo gasta.
+    w.text("randomness");
+    w.bool(m.randomness.is_some_and(|pool| pool.is_full()));
 
     w.text("memory");
     w.map(2);

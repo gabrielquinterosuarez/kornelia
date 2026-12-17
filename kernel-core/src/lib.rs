@@ -26,6 +26,7 @@ pub mod memory;
 pub mod paging;
 pub mod platform;
 pub mod protocol;
+pub mod randomness;
 pub mod screen;
 pub mod serial;
 pub mod stack;

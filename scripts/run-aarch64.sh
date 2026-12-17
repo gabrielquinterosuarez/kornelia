@@ -118,6 +118,13 @@ if [ -n "${SOCKET:-}" ]; then
     QMP=${QMP:-$SOCKET.qmp}
 fi
 
+# De donde saca el firmware numeros impredecibles (D32). NO_RNG=1 arma una maquina que no
+# tiene de donde: ahi lo que los necesita no tiene que arrancar.
+RNG_ARGS=(-device virtio-rng-pci,bus=pcie.0)
+if [ "${NO_RNG:-0}" = "1" ]; then
+    RNG_ARGS=()
+fi
+
 QMP_ARGS=()
 if [ -n "${QMP:-}" ]; then
     rm -f "$QMP"
@@ -169,6 +176,7 @@ exec qemu-system-aarch64 \
     `# proposito: un framebuffer que arma el firmware y entrega como una` \
     `# direccion, sin que haga falta ningun driver del lado del kernel.` \
     -device ramfb \
+    "${RNG_ARGS[@]}" \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$AAVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file=target/AAVMF_VARS-aarch64.fd \
     -drive format=raw,if=none,id=esp,file=fat:rw:target/esp-aarch64 \

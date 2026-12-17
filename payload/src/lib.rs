@@ -4,10 +4,14 @@
 
 #![no_std]
 
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
 pub mod filter;
+pub mod inside;
 pub mod net;
+pub mod random;
 pub mod selftest;
 pub mod settings;
+pub mod tunnel;

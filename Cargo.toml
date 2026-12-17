@@ -6,3 +6,8 @@ members = ["kernel-core", "boot-uefi", "kernel-x86_64", "kernel-aarch64", "verbs
 panic = "abort"
 lto = true
 opt-level = "s"
+
+# Las bibliotecas, optimizadas tambien en las pruebas: sin esto, hacer miles de
+# conexiones cifradas tarda minutos.
+[profile.dev.package."*"]
+opt-level = 3

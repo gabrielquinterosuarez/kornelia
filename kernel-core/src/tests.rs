@@ -305,7 +305,7 @@ fn only_what_is_free_counts_as_free() {
         Region::new(12288, 4096, Kind::Free),
         Region::new(16384, 1 << 30, Kind::Mmio),
     ];
-    let m = Machine { regions: &REGIONS, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
+    let m = Machine { regions: &REGIONS, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None };
 
     // 8 KiB: las dos regiones libres. Ni el firmware ni el MMIO cuentan, por
     // mas que el MMIO sea 1 GiB de espacio direccionable.
@@ -613,7 +613,7 @@ static MAP: [Region; 4] = [
 ];
 
 fn machine() -> Machine {
-    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
+    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None }
 }
 
 #[test]
@@ -664,7 +664,7 @@ fn without_a_map_nothing_is_ours() {
 // ---------------------------------------------------------------------------
 
 fn from_regions(regions: &'static [Region]) -> Machine {
-    Machine { regions: regions, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
+    Machine { regions: regions, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None }
 }
 
 #[test]
@@ -862,7 +862,7 @@ static SAMPLE_MAP: [Region; 3] = [
 ];
 
 fn sample_machine() -> Machine {
-    Machine { regions: &SAMPLE_MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
+    Machine { regions: &SAMPLE_MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None }
 }
 
 fn request_of(bytes: u64) -> Request {
@@ -1746,7 +1746,7 @@ fn which_chunks_have_kernel_inside_is_recognized() {
         Region::new(0x1000, 0x1000, Kind::Kernel),
         Region::new(GIB, GIB, Kind::Free),
     ];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
+    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None };
 
     // Los dos pedazos hay que partirlos, por motivos distintos: el primero
     // porque tiene kernel adentro, el segundo porque tiene memoria libre y de
@@ -1763,7 +1763,7 @@ fn a_chunk_with_only_devices_is_not_split() {
         Region::new(0, 0x1000, Kind::Kernel),
         Region::new(3 * GIB, GIB, Kind::Mmio),
     ];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
+    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None };
     assert!(crate::paging::needs_split(&m, 0), "el del kernel si");
     assert!(!crate::paging::needs_split(&m, 3), "el de puro mmio no");
     assert!(!crate::paging::needs_split(&m, 2), "y uno vacio tampoco");
@@ -1974,12 +1974,12 @@ fn what_the_machine_said_beats_what_can_be_deduced() {
     use crate::memory::Caching;
     static MAP: [Region; 1] =
         [Region { start: 0, bytes: GIB, kind: Kind::Reserved, caching: Caching::WriteBack }];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
+    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None };
     assert_eq!(crate::paging::attr_of(&m, 0), crate::paging::Attr::Memory);
 
     // Y la misma region sin el dato cae en la deduccion de siempre.
     static NO_DATA: [Region; 1] = [Region::new(0, GIB, Kind::Reserved)];
-    let m = Machine { regions: &NO_DATA, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
+    let m = Machine { regions: &NO_DATA, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None };
     assert_eq!(crate::paging::attr_of(&m, 0), crate::paging::Attr::Device);
 }
 
@@ -2004,6 +2004,7 @@ fn one_uncacheable_piece_decides_for_the_whole_page() {
         blob: crate::machine::Blob::Absent,
         screen: None,
         dropped_regions: 0,
+        randomness: None,
     };
     assert_eq!(crate::paging::attr_of(&m, 0), crate::paging::Attr::Device);
 }
@@ -2024,7 +2025,7 @@ fn both_ways() -> Machine {
     // `boot-uefi`, que es quien habla UEFI (D24).
     static MAP: [Region; 1] =
         [Region { start: 0, bytes: GIB, kind: Kind::Free, caching: Caching::WriteBack }];
-    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
+    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0, randomness: None }
 }
 
 /// Lee como leeria el kernel, sin la red: en los tests no hay quien rechace.
@@ -2409,4 +2410,34 @@ fn a_gicv3_and_its_routes_come_out_of_the_tree() {
     assert_eq!(acpi::route(hw.streams, 8), Some((0x905_0000, 8)));
     assert_eq!(acpi::route(hw.streams, 0x108), Some((0x906_0000, 0x48)));
     assert_eq!(acpi::route(hw.senders, 8), Some((0x0808_0000, 0x2008)));
+}
+
+// --- El azar del firmware (D32) ---------------------------------------------
+
+#[test]
+fn randomness_is_handed_out_once() {
+    let pool = crate::randomness::Pool::new();
+    assert!(pool.take().is_none());
+    assert!(pool.fill(|b| {
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = i as u8;
+        }
+        true
+    }));
+    assert!(pool.is_full());
+    assert_eq!(pool.take().unwrap()[..3], [0, 1, 2]);
+    assert!(!pool.is_full());
+    assert!(pool.take().is_none());
+}
+
+#[test]
+fn a_broken_generator_is_not_believed() {
+    let pool = crate::randomness::Pool::new();
+    assert!(!pool.fill(|_| false));
+    assert!(!pool.fill(|_| true), "dijo que si y dejo todo en cero");
+    assert!(!pool.fill(|b| {
+        b.fill(0xFF);
+        true
+    }));
+    assert!(!pool.is_full());
 }

@@ -5,11 +5,12 @@
 
 use crate::e1000::{self, E1000};
 use crate::status::{State, Status};
-use crate::{start, SETTINGS};
+use crate::{entropy, heap, start, SETTINGS};
 use core::hint::black_box;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
 use payload::net::{self, Net};
+use payload::random::Random;
 use payload::settings::{self, Settings};
 use smoltcp::time::Instant;
 use verbs::gate;
@@ -57,6 +58,21 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
 
     let Settings::Written(written) = settings::read(black_box(&SETTINGS)) else { return 0 };
     let Some(wanted) = settings::network(written) else { return 0 };
+    let Some(door) = settings::door(written) else { return 0 };
+
+    // El azar, antes que la placa: sin el no hay red que abrir.
+    let mut random = Random::new(ask!(status, seed));
+    random.stir(&gate::ticks().to_le_bytes());
+    let cpu = entropy::from_cpu();
+    for word in cpu.iter().flatten() {
+        random.stir(&word.to_le_bytes());
+    }
+    if cpu.is_none() && ask!(status, seeded) == 0 {
+        tell!(status, state, State::NoRandomness as u32);
+        return 0;
+    }
+    tell!(status, seed, random.array());
+    tell!(status, seeded, 1);
 
     let shared = ask!(status, shared) as *mut e1000::Shared;
     let card = E1000::start(ask!(status, window), shared, || ms() > RESET_MS);
@@ -69,12 +85,15 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
 
     // El lugar de trabajo, vacio. Despues de un panico tambien: lo que haya ahi es de la
     // vuelta que termino mal.
-    let room = (status_at + 4096) as *mut Room;
-    room.write(Room::EMPTY);
+    let room_at = status_at + 4096;
+    let room = Room::place(room_at as *mut Room);
+    heap::HEAP.open(room_at + (size_of::<Room>() as u64).next_multiple_of(4096));
 
-    let mac = card.mac.iter().fold(0u64, |all, b| all << 8 | *b as u64);
     let now = || Instant::from_millis(ms() as i64);
-    let mut net = Net::new(&mut card, card_mac(mac), mac ^ gate::ticks(), now(), &wanted, &mut *room);
+    let mac = card.mac;
+    let Some(mut net) = Net::new(&mut card, mac, random, now(), &wanted, door, room) else {
+        return 0;
+    };
     tell!(status, state, State::Running as u32);
 
     let panics = ask!(status, panics);
@@ -110,6 +129,8 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
         tell!(status, sent, card.sent);
         tell!(status, dropped, card.dropped);
         tell!(status, heard, net.heard);
+        tell!(status, trusted, net.trusted);
+        tell!(status, connected, net.connected(now()) as u64);
         tell!(status, turns, turns);
         // Estuvo en pie un minuto: los panicos de antes no cuentan para rendirse.
         if at > 60_000 && panics != 0 && ask!(status, panics) == panics {
@@ -119,11 +140,6 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
     card.stop();
     tell!(status, state, State::Stopped as u32);
     0
-}
-
-fn card_mac(all: u64) -> [u8; 6] {
-    let b = all.to_be_bytes();
-    [b[2], b[3], b[4], b[5], b[6], b[7]]
 }
 
 /// Si el que entro en panico es el residente, lo vuelve a empezar. Si no, vuelve.

@@ -54,7 +54,11 @@ No es el kernel (D4): usa sólo los once verbos.
   disco de la máquina.
 - Se configura **sin recompilar**: las claves van a un hueco fijo del archivo.
 - **Consigue dirección solo**, IPv4 e IPv6, y atiende desde un núcleo propio sin nadie del
-  otro lado del cable. Todavía no le contesta a nadie: falta la puerta.
+  otro lado del cable.
+- **Y deja entrar sólo a quien tiene clave**, por WireGuard. Entra el cliente de cualquier
+  sistema; se prueba contra el del kernel de Linux. Adentro todavía sólo contesta un ping.
+- El kernel le pide **azar al firmware** y lo entrega una sola vez (D32). Sin de dónde
+  sacarlo, la red no se abre.
 - Un paquete que lo haga entrar en pánico no lo deja muerto: **se levanta solo**. Y los dos
   que se sabe que tiran a la biblioteca de red ni le llegan.
 

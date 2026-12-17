@@ -493,7 +493,16 @@ else
     # Y contra dos redes. La de QEMU reparte direcciones de verdad, pero no deja mandar
     # un paquete cualquiera; en la otra, el otro extremo del cable es el cliente, y le
     # manda lo que le puede mandar cualquiera que este en la misma red.
-    step "un programa consigue direccion solo y no le abre a nadie (D31)"
+    step "un programa atiende por red, y entra solo quien tiene clave (D31)"
+    # El tunel se prueba en una red aparte, que se puede armar sin ser administrador
+    # donde el sistema lo permite.
+    has_wireguard=""
+    if command -v "${WG:-wg}" >/dev/null \
+        && unshare --map-root-user --net ip link add wg0 type wireguard 2>/dev/null; then
+        has_wireguard=1
+    else
+        unbuildable="$unbuildable\n  - el tunel contra el WireGuard de Linux (falta el paquete wireguard-tools, o permiso para armar una red aparte)"
+    fi
     for arch in x86_64 aarch64; do
         if ! ./scripts/build-payload.sh "$arch" >/dev/null 2>&1; then
             bad "$arch: no se pudo compilar payload/"
@@ -503,7 +512,10 @@ else
         program="target/payload-$arch.bin"
         # Se configura **despues** de compilarlo, que es lo que hace posible un
         # instalador que no recompila nada.
-        configured() { ./scripts/fill-settings.py "$program" "$@" --port 5555; }
+        configured() {
+            ./scripts/fill-settings.py "$program" "$@" --port 5555 \
+                --client "$tmp/$arch-client.conf" >/dev/null
+        }
         configured "$tmp/$arch-auto.bin"
         configured "$tmp/$arch-fixed.bin" --v4 10.9.0.7/24,10.9.0.1 --v6 fd00:9::7/64,fe80::1
         configured "$tmp/$arch-router.bin" --v4 10.9.0.7/24 --v6 auto
@@ -523,7 +535,20 @@ else
                 --what cores --resident --own-cable
             closed "residente: ok" || bad "$arch: el programa no atiende (red $net)"
         done
+
+        # Y la puerta, contra el WireGuard de verdad: el del kernel de Linux, configurado
+        # con el archivo que se le daria a una persona.
+        if [ -n "$has_wireguard" ]; then
+            configured "$tmp/$arch-tunnel.bin"
+            BLOB="$tmp/$arch-tunnel.bin" run "$arch-tunel" 300 --arch "$arch" --what cores \
+                --tunnel "$tmp/$arch-client.conf"
+            closed "tunel: ok" || bad "$arch: el WireGuard de Linux no entra, o entra quien no debe"
+        fi
     done
+    # Una placa sin generador de azar, que es lo comun en ARM: no se abre (D32).
+    NO_RNG=1 BLOB="$tmp/aarch64-auto.bin" run aarch64-sin-azar 240 --arch aarch64 \
+        --what cores --resident
+    closed "residente: no abre sin azar" || bad "aarch64 abre la red sin de donde sacar azar"
     # Y cuando **no** tiene que arrancar. Sin configurar, con algo que no se entiende, y
     # sin un nucleo libre: que lo diga, y que la maquina siga.
     refuses() {

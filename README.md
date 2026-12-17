@@ -117,8 +117,9 @@ declara el DMA, comprueba la suma y salta.
 `payload/` también sale a binario plano, pero **puede llevar bibliotecas**: se
 corrige sus propias direcciones al arrancar. Deja una copia suya en un núcleo
 propio, consigue dirección (IPv4 por DHCP o fija, IPv6 anunciada por el router o
-fija) y escucha un puerto. **Todavía no le contesta a nadie**: falta el túnel, y
-hasta que esté no se abre nada. Sin configurar, ni arranca. Se compila una sola vez: las claves y la red se escriben después, en
+fija) y deja entrar por un **túnel WireGuard** a quien tenga clave. A los demás no
+les contesta nada. Adentro, por ahora, sólo contesta un ping: falta llevar ahí el
+protocolo. Sin configurar, o sin de dónde sacar azar, ni arranca. Se compila una sola vez: las claves y la red se escriben después, en
 un hueco fijo del archivo, sin recompilar. El mismo archivo sirve grabado en el
 disco o como `blob.bin`.
 
@@ -127,6 +128,7 @@ disco o como `blob.bin`.
 ```bash
 rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
 sudo apt install qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64
+sudo apt install wireguard-tools    # para que el portón pruebe el túnel; sin eso lo dice
 ```
 
 Para compilar `blob/` y `payload/` hacen falta además los dos targets de bare-metal,

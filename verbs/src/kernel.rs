@@ -416,6 +416,34 @@ impl<const R: usize> Session<R> {
         self.send(w.done()?).map(|_| ())
     }
 
+    /// Los numeros impredecibles que trajo el firmware, si trajo. **Se entregan una sola
+    /// vez**: el que los pide los gasta (D32).
+    pub fn randomness(&mut self, out: &mut [u8; 64]) -> Option<()> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("describe");
+        w.map(1);
+        w.text("what");
+        w.array(1);
+        w.text("randomness");
+        let mut r = self.send(w.done()?)?;
+        r.find("randomness")?;
+        let got = r.bytes()?;
+        if got.len() != out.len() {
+            return None;
+        }
+        out.copy_from_slice(got);
+        // Que no quede otra copia en el lugar de las respuestas.
+        let room = self.reply.as_mut_ptr() as *mut u8;
+        for i in 0..R {
+            // SAFETY: son R bytes nuestros, y lo prestado ya se copio.
+            unsafe { room.add(i).write_volatile(0) };
+        }
+        Some(())
+    }
+
     /// A que ritmo sube el contador de la maquina. Cero si no lo dice.
     pub fn hz(&self) -> u64 {
         self.hz

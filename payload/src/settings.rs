@@ -14,6 +14,8 @@
 //!  24  lo escrito
 //! ```
 
+use crate::tunnel::{self, Peer, PEERS};
+use smoltcp::wire::{IpAddress, IpCidr};
 use verbs::cbor::Reader;
 
 /// En que byte del archivo esta. Lo hace cumplir `payload.ld`.
@@ -142,6 +144,87 @@ pub fn network(written: &[u8]) -> Option<Network> {
     Some(Network { v4, v6, port })
 }
 
+/// Quien puede entrar, y con que clave se lo reconoce.
+///
+/// `{"secret": ..., "seed": ..., "inside": {"address", "prefix"}, "peers": [{"key",
+/// "inside", "shared"}]}`, al lado de lo de la red. `shared` puede no estar.
+pub struct Door {
+    /// La clave privada de la maquina.
+    pub secret: [u8; 32],
+    /// Numeros que puso el instalador, distintos en cada instalacion.
+    pub seed: [u8; 32],
+    /// Que direccion tiene la maquina adentro del tunel.
+    pub inside: IpCidr,
+    pub peers: heapless::Vec<Peer<IpAddress>, PEERS>,
+}
+
+/// `None` si falta algo o algo no tiene sentido. **Sin nadie autorizado tambien**: una
+/// puerta que no puede abrir nadie no se distingue de una que se olvidaron de configurar.
+pub fn door(written: &[u8]) -> Option<Door> {
+    let look = |key: &str| {
+        let mut r = Reader::new(written);
+        r.find(key)?;
+        Some(r)
+    };
+    let secret: [u8; 32] = look("secret")?.bytes()?.try_into().ok()?;
+    let seed: [u8; 32] = look("seed")?.bytes()?.try_into().ok()?;
+    // Una clave en cero es un hueco que nadie lleno, no una clave.
+    if secret == [0; 32] || seed == [0; 32] {
+        return None;
+    }
+    let inside = look("inside")?;
+    let within = |key: &str| {
+        let mut r = Reader::new(inside.rest());
+        r.find(key)?;
+        Some(r)
+    };
+    let address = one_address(within("address")?.bytes()?)?;
+    let prefix = u8::try_from(within("prefix")?.uint()?).ok()?;
+    let longest = if matches!(address, IpAddress::Ipv4(_)) { 32 } else { 128 };
+    if prefix > longest {
+        return None;
+    }
+    let inside = IpCidr::new(address, prefix);
+
+    let mut list = look("peers")?;
+    let mut peers = heapless::Vec::<Peer<IpAddress>, PEERS>::new();
+    for _ in 0..list.array()? {
+        let within = |key: &str| {
+            let mut r = Reader::new(list.rest());
+            r.find(key)?;
+            r.bytes()
+        };
+        let key: [u8; 32] = within("key")?.try_into().ok()?;
+        let at = one_address(within("inside")?)?;
+        let shared = match within("shared") {
+            Some(shared) => shared.try_into().ok()?,
+            None => [0; 32],
+        };
+        // Cada uno con su clave y su direccion, y que se lo alcance desde la de la maquina:
+        // con dos iguales no se sabria a quien contestarle.
+        let repeated = |p: &Peer<IpAddress>| p.key == key || p.inside == at;
+        if key == [0; 32]
+            || key == tunnel::public_of(&secret)
+            || at == address
+            || !inside.contains_addr(&at)
+            || peers.iter().any(repeated)
+        {
+            return None;
+        }
+        peers.push(Peer { key, shared, inside: at }).ok()?;
+        list.skip()?;
+    }
+    (!peers.is_empty()).then_some(Door { secret, seed, inside, peers })
+}
+
+fn one_address(bytes: &[u8]) -> Option<IpAddress> {
+    let one = match *bytes {
+        [a, b, c, d] => IpAddress::v4(a, b, c, d),
+        _ => IpAddress::Ipv6(<[u8; 16]>::try_from(bytes).ok()?.into()),
+    };
+    one.is_unicast().then_some(one)
+}
+
 enum Choice<'a> {
     Off,
     Auto,
@@ -254,6 +337,49 @@ mod tests {
         assert_eq!(fixed_v4(&[224, 0, 0, 1], 24), None);
         assert_eq!(fixed_v4(&[0, 0, 0, 0], 24), None);
         assert_eq!(fixed_v4(&[10, 0, 0], 24), None);
+    }
+
+    fn guarded(peers: &[([u8; 32], [u8; 4])]) -> Option<Door> {
+        let mut w = Writer::<1024>::new();
+        w.map(4);
+        w.text("secret");
+        w.blob(&[1; 32]);
+        w.text("seed");
+        w.blob(&[2; 32]);
+        w.text("peers");
+        w.array(peers.len() as u64);
+        for (key, inside) in peers {
+            w.map(2);
+            w.text("key");
+            w.blob(key);
+            w.text("inside");
+            w.blob(inside);
+        }
+        w.text("inside");
+        w.map(2);
+        w.text("address");
+        w.blob(&[10, 7, 0, 1]);
+        w.text("prefix");
+        w.uint(24);
+        door(w.done().unwrap())
+    }
+
+    #[test]
+    fn a_door_needs_someone_who_can_open_it() {
+        let two = guarded(&[([3; 32], [10, 7, 0, 2]), ([4; 32], [10, 7, 0, 3])]).unwrap();
+        assert_eq!(two.peers.len(), 2);
+        assert_eq!(two.peers[1].key, [4; 32]);
+        assert_eq!(two.peers[1].inside, IpAddress::v4(10, 7, 0, 3));
+        assert!(guarded(&[]).is_none());
+        // Dos con la misma clave o la misma direccion, uno con la de la maquina, uno de
+        // otra red, y una clave sin llenar.
+        assert!(guarded(&[([3; 32], [10, 7, 0, 2]), ([3; 32], [10, 7, 0, 3])]).is_none());
+        assert!(guarded(&[([3; 32], [10, 7, 0, 2]), ([4; 32], [10, 7, 0, 2])]).is_none());
+        assert!(guarded(&[([3; 32], [10, 7, 0, 1])]).is_none());
+        assert!(guarded(&[([3; 32], [10, 8, 0, 2])]).is_none());
+        assert!(guarded(&[([0; 32], [10, 7, 0, 2])]).is_none());
+        assert!(guarded(&[([3; 32], [10, 7, 0, 2]); 9]).is_none());
+        assert!(door(b"").is_none());
     }
 
     #[test]

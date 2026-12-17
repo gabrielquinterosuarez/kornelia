@@ -1,7 +1,7 @@
 //! El programa que va a hacer que la maquina atienda por red sola (D31).
 //!
-//! Por ahora consigue una direccion y escucha un puerto, **sin atender a nadie**: falta
-//! la puerta, y hasta que este no se abre nada.
+//! Consigue una direccion, escucha un puerto y deja entrar por un tunel a quien tenga
+//! clave. Adentro todavia no hay con quien hablar: falta llevar ahi el protocolo.
 //!
 //! Sirve en los dos lugares donde puede estar, y es el mismo archivo: en el disco,
 //! traido por el blob (D19), o como `blob.bin`, al lado del kernel.
@@ -10,6 +10,8 @@
 #![no_main]
 
 mod e1000;
+mod entropy;
+mod heap;
 mod launch;
 mod resident;
 mod start;
@@ -52,10 +54,10 @@ unsafe extern "C" fn payload_main(base: u64) -> ! {
     };
     // Que se entienda se mira **antes** de tomar nada: si no, quedarian un nucleo y una
     // placa reclamados para un programa que no va a arrancar.
-    if settings::network(written).is_none() {
+    let (Some(_), Some(door)) = (settings::network(written), settings::door(written)) else {
         gate::finish(BAD_SETTINGS);
-    }
-    match launch::launch(base) {
+    };
+    match launch::launch(base, &door) {
         // Donde va contando como le va. Es lo unico que se puede dejar dicho.
         Ok(status) => gate::finish(status),
         Err(why) => gate::finish(why as u64),

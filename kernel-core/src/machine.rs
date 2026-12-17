@@ -31,6 +31,8 @@ pub struct Machine {
     pub screen: Option<Screen>,
     /// Regiones que el firmware informo y no entraron en el mapa.
     pub dropped_regions: usize,
+    /// Los numeros impredecibles que dio el firmware, si tenia de donde (D32).
+    pub randomness: Option<&'static crate::randomness::Pool>,
 }
 
 /// El blob que el entorno de arranque trajo del disco (D18).
@@ -114,6 +116,7 @@ impl Machine {
             blob: Blob::Absent,
             screen: None,
             dropped_regions: 0,
+            randomness: None,
         }
     }
 

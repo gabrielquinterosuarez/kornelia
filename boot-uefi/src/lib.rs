@@ -36,6 +36,7 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use kernel_core::machine::{Blob, Machine, Screen, Tables};
 use kernel_core::memory::{Caching, Kind, Region};
+use kernel_core::randomness::Pool;
 
 // ---------------------------------------------------------------------------
 // Codigos de estado
@@ -459,6 +460,10 @@ pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Mach
     // exige. Es la misma trampa que ya obliga a cargar el blob aca arriba.
     let screen = find_screen(&*bs);
 
+    // Y el azar, por lo mismo: en una maquina cuyo procesador no trae generador, el
+    // unico que sabe de donde sacarlo es el firmware, y en un momento ya no va a estar.
+    let randomness = find_randomness(&*bs);
+
     let buffer = &raw mut BUFFER as *mut u8;
 
     // Sin valor inicial: el unico camino que sale del bucle de abajo es el que
@@ -521,6 +526,7 @@ pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Mach
         blob,
         screen,
         dropped_regions,
+        randomness,
     }
 }
 
@@ -872,6 +878,44 @@ const GRAPHICS_OUTPUT: Guid = Guid(
     0x4a38,
     [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 );
+
+/// El generador de numeros impredecibles del firmware.
+const RANDOM_NUMBERS: Guid = Guid(
+    0x3152_bca5,
+    0xeade,
+    0x433d,
+    [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+);
+
+#[repr(C)]
+struct RandomNumbers {
+    get_info: *mut c_void,
+    /// Con el algoritmo en nulo usa el que le parezca mejor.
+    get: unsafe extern "efiapi" fn(
+        this: *const RandomNumbers,
+        algorithm: *const Guid,
+        length: usize,
+        out: *mut u8,
+    ) -> Status,
+}
+
+static POOL: Pool = Pool::new();
+
+/// Le pide al firmware numeros que nadie pueda adivinar (D32).
+///
+/// Que no tenga es normal y no es una falla: es opcional, y la maquina lo dice.
+unsafe fn find_randomness(boot: &BootServices) -> Option<&'static Pool> {
+    let mut found: *mut c_void = core::ptr::null_mut();
+    let status = (boot.locate_protocol)(&RANDOM_NUMBERS, core::ptr::null_mut(), &mut found);
+    if status != SUCCESS || found.is_null() {
+        return None;
+    }
+    let source = found as *const RandomNumbers;
+    POOL.fill(|out| {
+        ((*source).get)(source, core::ptr::null(), out.len(), out.as_mut_ptr()) == SUCCESS
+    })
+    .then_some(&POOL)
+}
 
 /// Como esta armado un pixel. Solo interesan los dos que son de 32 bits.
 const PIXEL_RGB: u32 = 0;
