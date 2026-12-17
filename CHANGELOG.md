@@ -53,6 +53,10 @@ No es el kernel (D4): usa sólo los once verbos.
 - Sirve igual desde el disco o como `blob.bin`, así que instalar no obliga a pisar el
   disco de la máquina.
 - Se configura **sin recompilar**: las claves van a un hueco fijo del archivo.
+- **Consigue dirección solo**, IPv4 e IPv6, y atiende desde un núcleo propio sin nadie del
+  otro lado del cable. Todavía no le contesta a nadie: falta la puerta.
+- Un paquete que lo haga entrar en pánico no lo deja muerto: **se levanta solo**. Y los dos
+  que se sabe que tiran a la biblioteca de red ni le llegan.
 
 ### Antes de mostrarlo
 

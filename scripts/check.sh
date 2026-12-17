@@ -485,42 +485,59 @@ else
         [ "$n" -le 1 ] || bad "$arch: el blob dejo $n reclamos sin devolver"
     done
 
-    # --- El programa con bibliotecas adentro (D31) ---------------------------
+    # --- El programa que se queda atendiendo (D31) ---------------------------
     #
-    # Por los dos caminos, porque entra distinto en cada uno: al del disco lo llama
-    # el blob, al otro lo salta el kernel. Y cada uno deja otro valor:
-    #   0x5011d0  todo lo que lleva adentro da bien, y nadie lo configuro
-    #   0x5011d1  lo mismo, y ve lo que se escribio **despues** de compilarlo
-    # El segundo es lo que hace posible un instalador que no recompila nada.
-    step "un programa con bibliotecas corre desde el disco y como blob (D31)"
+    # Por los dos caminos por los que puede llegar, porque entra distinto en cada uno:
+    # al del disco lo llama el blob, al otro lo salta el kernel.
+    #
+    # Y contra dos redes. La de QEMU reparte direcciones de verdad, pero no deja mandar
+    # un paquete cualquiera; en la otra, el otro extremo del cable es el cliente, y le
+    # manda lo que le puede mandar cualquiera que este en la misma red.
+    step "un programa consigue direccion solo y no le abre a nadie (D31)"
     for arch in x86_64 aarch64; do
         if ! ./scripts/build-payload.sh "$arch" >/dev/null 2>&1; then
             bad "$arch: no se pudo compilar payload/"
             { ./scripts/build-payload.sh "$arch" 2>&1 || true; } | tail -n 15
             continue
         fi
-        ./scripts/client.py --arch "$arch" --program "target/payload-$arch.bin" \
+        program="target/payload-$arch.bin"
+        # Se configura **despues** de compilarlo, que es lo que hace posible un
+        # instalador que no recompila nada.
+        configured() { ./scripts/fill-settings.py "$program" "$@" --port 5555; }
+        configured "$tmp/$arch-auto.bin"
+        configured "$tmp/$arch-fixed.bin" --v4 10.9.0.7/24,10.9.0.1 --v6 fd00:9::7/64,fe80::1
+        configured "$tmp/$arch-router.bin" --v4 10.9.0.7/24 --v6 auto
+
+        # Desde el disco, todo automatico. En un disco aparte: el de siempre queda de una
+        # corrida a la otra, y lo que se grabe aca se lo encontraria la prueba que venga
+        # despues.
+        ./scripts/client.py --arch "$arch" --program "$tmp/$arch-auto.bin" \
             --write-payload "$payload_dir/$arch-program.bin" >/dev/null
-        # En un disco aparte: el de siempre queda de una corrida a la otra, y lo que
-        # se grabe aca se lo encontraria la prueba que venga despues.
         DISK="$tmp/$arch-program.img" \
             BLOB="target/blob-$arch.bin" PAYLOAD="$payload_dir/$arch-program.bin" \
-            run "$arch-programa-disco" 240 --arch "$arch" --what claims
-        if ! grep -qE "the blob returned, leaving 0x5011d0[[:space:]]*$" <<<"$output"; then
-            bad "$arch: el programa no anduvo desde el disco"
-            hint "blob|faulted|leaving" 4
-        fi
+            run "$arch-residente-disco" 240 --arch "$arch" --what cores --resident
+        closed "residente: ok" || bad "$arch: el programa del disco no atiende"
 
-        ./scripts/fill-settings.py "target/payload-$arch.bin" "$tmp/$arch-filled.bin" \
-            --text prueba || bad "$arch: no se pudo escribir la configuracion"
-        BLOB="$tmp/$arch-filled.bin" \
-            run "$arch-programa-blob" 240 --arch "$arch" --what claims
-        if ! grep -qE "the blob returned, leaving 0x5011d1[[:space:]]*$" <<<"$output"; then
-            bad "$arch: el programa no anduvo como blob, o no vio su configuracion"
-            hint "blob|faulted|leaving" 4
-        fi
-        grep -qFe "ok=True" <<<"$output" || bad "$arch: no contesta despues del programa"
+        for net in fixed router; do
+            BLOB="$tmp/$arch-$net.bin" run "$arch-residente-$net" 240 --arch "$arch" \
+                --what cores --resident --own-cable
+            closed "residente: ok" || bad "$arch: el programa no atiende (red $net)"
+        done
     done
+    # Y cuando **no** tiene que arrancar. Sin configurar, con algo que no se entiende, y
+    # sin un nucleo libre: que lo diga, y que la maquina siga.
+    refuses() {
+        local name=$1 want=$2
+        shift 2
+        run "programa-$name" 240 --arch x86_64 --what claims "$@"
+        grep -qE "the blob returned, leaving $want[[:space:]]*$" <<<"$output" \
+            || { bad "el programa $name no dijo $want"; hint "blob|faulted|leaving" 4; }
+        grep -qFe "ok=True" <<<"$output" || bad "no contesta despues del programa $name"
+    }
+    BLOB=target/payload-x86_64.bin refuses sin-configurar 0x5011d0
+    ./scripts/fill-settings.py target/payload-x86_64.bin "$tmp/unreadable.bin" --text prueba
+    BLOB="$tmp/unreadable.bin" refuses ilegible 0xbad7
+    BLOB="$tmp/x86_64-auto.bin" refuses sin-nucleo 0xbae4 --smp 1
 
     step "el blob se carga, le habla al kernel y se puede cancelar"
     blob_dir=$tmp/blob

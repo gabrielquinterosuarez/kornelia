@@ -1,8 +1,7 @@
 //! El programa que va a hacer que la maquina atienda por red sola (D31).
 //!
-//! Por ahora es el cimiento: entra, se comprueba a si mismo, y dice como le fue.
-//! Lo que esta probado con eso es lo que no habia: un programa **compilado, con
-//! bibliotecas adentro**, corriendo sin sistema operativo.
+//! Por ahora consigue una direccion y escucha un puerto, **sin atender a nadie**: falta
+//! la puerta, y hasta que este no se abre nada.
 //!
 //! Sirve en los dos lugares donde puede estar, y es el mismo archivo: en el disco,
 //! traido por el blob (D19), o como `blob.bin`, al lado del kernel.
@@ -10,7 +9,11 @@
 #![no_std]
 #![no_main]
 
+mod e1000;
+mod launch;
+mod resident;
 mod start;
+mod status;
 
 use core::panic::PanicInfo;
 use payload::selftest;
@@ -19,8 +22,6 @@ use verbs::gate;
 
 /// Lo que deja si todo lo que lleva adentro anda y nadie lo configuro.
 const SOUND: u64 = 0x50_11D0;
-/// Lo mismo, y ademas con lo que escribio el instalador a la vista.
-const CONFIGURED: u64 = 0x50_11D1;
 /// Hay algo escrito en el hueco y no se entiende.
 const BAD_SETTINGS: u64 = 0xBAD7;
 
@@ -44,16 +45,28 @@ unsafe extern "C" fn payload_main(base: u64) -> ! {
     }
     // `black_box`: para el compilador esto es una constante que ya conoce, y la
     // usaria sin mirar la memoria. Pero el archivo lo cambiaron despues.
-    match settings::read(core::hint::black_box(&SETTINGS)) {
+    let written = match settings::read(core::hint::black_box(&SETTINGS)) {
         Settings::Missing => gate::finish(SOUND),
-        Settings::Written(_) => gate::finish(CONFIGURED),
         Settings::Unreadable => gate::finish(BAD_SETTINGS),
+        Settings::Written(written) => written,
+    };
+    // Que se entienda se mira **antes** de tomar nada: si no, quedarian un nucleo y una
+    // placa reclamados para un programa que no va a arrancar.
+    if settings::network(written).is_none() {
+        gate::finish(BAD_SETTINGS);
+    }
+    match launch::launch(base) {
+        // Donde va contando como le va. Es lo unico que se puede dejar dicho.
+        Ok(status) => gate::finish(status),
+        Err(why) => gate::finish(why as u64),
     }
 }
 
-/// No hay por donde contar nada, asi que sale por la misma puerta con un valor
-/// distinto. El arranque sigue igual (P5).
+/// No hay por donde contar nada. En la copia que atiende, volver a empezar; en el
+/// programa que la lanza, salir por la misma puerta con un valor distinto, y el arranque
+/// sigue igual (P5).
 #[panic_handler]
 fn panicked(_: &PanicInfo) -> ! {
+    resident::start_over();
     gate::finish(0xDEAD)
 }

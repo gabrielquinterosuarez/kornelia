@@ -12,9 +12,9 @@ use crate::gate;
 
 /// Cuanto ocupa el pedido mas grande que arma este blob.
 const REQUEST_ROOM: usize = 128;
-/// Y cuanto lugar se deja para una respuesta. `describe` puede devolver mucho,
-/// pero este blob solo pide sus secciones chicas.
-const REPLY_ROOM: usize = 512;
+/// Y cuanto lugar se deja para una respuesta, si no se pide otro. `describe` puede
+/// devolver mucho, pero el blob solo pide sus secciones chicas.
+pub const REPLY_ROOM: usize = 512;
 
 /// Un reclamo de memoria, como lo devuelve `mem.claim`.
 #[derive(Clone, Copy)]
@@ -34,7 +34,7 @@ pub struct Bus {
 }
 
 /// El canal del blob hacia el kernel.
-pub struct Session {
+pub struct Session<const R: usize = REPLY_ROOM> {
     next_id: u64,
     /// Cuantas veces por segundo sube el contador de la maquina. Cero si no lo
     /// dice.
@@ -42,10 +42,10 @@ pub struct Session {
     /// Sin inicializar **a proposito**: lo llena el kernel. Ponerlo en cero
     /// haria que el compilador llame a `memset`, que es una entrada en la GOT, y
     /// eso en un blob no puede existir (ver `blob.ld`).
-    reply: core::mem::MaybeUninit<[u8; REPLY_ROOM]>,
+    reply: core::mem::MaybeUninit<[u8; R]>,
 }
 
-impl Session {
+impl<const R: usize> Session<R> {
     pub fn new() -> Self {
         Self { next_id: 0x0B10, hz: 0, reply: core::mem::MaybeUninit::uninit() }
     }
@@ -101,11 +101,11 @@ impl Session {
     /// hubiera andado.
     fn send(&mut self, request: &[u8]) -> Option<Reader<'_>> {
         let room = self.reply.as_mut_ptr() as *mut u8;
-        // SAFETY: `room` son REPLY_ROOM bytes nuestros, y el pedido vive
+        // SAFETY: `room` son R bytes nuestros, y el pedido vive
         // mientras dure la llamada.
         let used =
-            unsafe { gate::service(request.as_ptr(), request.len(), room, REPLY_ROOM) };
-        if used == 0 || used > REPLY_ROOM {
+            unsafe { gate::service(request.as_ptr(), request.len(), room, R) };
+        if used == 0 || used > R {
             return None;
         }
         // SAFETY: el kernel dejo `used` bytes ahi, asi que esa parte ya no esta
@@ -309,6 +309,116 @@ impl Session {
         w.text("handle");
         w.uint(handle);
         self.send(w.done()?).map(|_| ())
+    }
+
+    /// Reclama memoria **sin** dejarla alcanzable sin privilegio: es lo que pide
+    /// `exec raw`, que corre en un nucleo propio con el privilegio entero.
+    pub fn claim_private(&mut self, bytes: u64, align: u64) -> Option<Claim> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("mem.claim");
+        w.map(2);
+        w.text("bytes");
+        w.uint(bytes);
+        w.text("align");
+        w.uint(align);
+        self.claim_reply(w.done()?)
+    }
+
+    /// Escribe en un reclamo. En uno privado es el unico camino: el que corre sin
+    /// privilegio no lo alcanza, y el kernel si.
+    ///
+    /// `N` es cuanto lugar se arma para el pedido: los datos, y unos 64 bytes mas.
+    pub fn write<const N: usize>(&mut self, handle: u64, off: u64, data: &[u8]) -> Option<()> {
+        let id = self.id();
+        let mut w = Writer::<N>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("mem.write");
+        w.map(3);
+        w.text("handle");
+        w.uint(handle);
+        w.text("off");
+        w.uint(off);
+        w.text("bytes");
+        w.blob(data);
+        self.send(w.done()?).map(|_| ())
+    }
+
+    /// Reclama un nucleo cualquiera de los que haya libres.
+    ///
+    /// Se prueban en orden y se sigue con el proximo si uno no se puede: el que esta
+    /// atendiendo este pedido tambien figura en la lista, y ese nunca se puede.
+    pub fn claim_core(&mut self) -> Option<u64> {
+        let mut which = 0;
+        loop {
+            let name = self.core_at(which)?;
+            let id = self.id();
+            let mut w = Writer::<REQUEST_ROOM>::new();
+            w.array(3);
+            w.uint(id);
+            w.text("core.claim");
+            w.map(1);
+            w.text("id");
+            w.uint(name);
+            if let Some(mut r) = self.send(w.done()?) {
+                r.find("handle")?;
+                return r.uint();
+            }
+            which += 1;
+        }
+    }
+
+    /// Como nombra la maquina al nucleo que esta en ese lugar de su lista.
+    fn core_at(&mut self, which: u64) -> Option<u64> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("describe");
+        w.map(1);
+        w.text("what");
+        w.array(1);
+        w.text("cpus");
+        let mut r = self.send(w.done()?)?;
+        r.find("cpus")?;
+        if which >= r.array()? {
+            return None;
+        }
+        for _ in 0..which {
+            r.skip()?;
+        }
+        r.find("id")?;
+        r.uint()
+    }
+
+    /// Manda a correr eso en un nucleo reclamado, con el privilegio entero, y no
+    /// espera a que termine.
+    pub fn start_on(&mut self, core: u64, handle: u64, off: u64) -> Option<()> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("exec");
+        w.map(5);
+        w.text("handle");
+        w.uint(handle);
+        w.text("off");
+        w.uint(off);
+        w.text("mode");
+        w.text("raw");
+        w.text("core");
+        w.uint(core);
+        w.text("wait");
+        w.bool(false);
+        self.send(w.done()?).map(|_| ())
+    }
+
+    /// A que ritmo sube el contador de la maquina. Cero si no lo dice.
+    pub fn hz(&self) -> u64 {
+        self.hz
     }
 }
 

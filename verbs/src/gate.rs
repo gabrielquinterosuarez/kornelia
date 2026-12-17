@@ -105,6 +105,36 @@ pub fn ticks() -> u64 {
     t
 }
 
+/// Que todo lo escrito hasta aca se vea, tambien desde un aparato, **antes** que lo
+/// que se escriba despues.
+///
+/// Un aparato mira la memoria por su cuenta. Si el aviso de "hay algo nuevo" le llega
+/// antes que lo nuevo, lee lo viejo. x86_64 no reordena estas dos cosas y alcanza con
+/// que no las reordene el compilador; ARM si.
+#[cfg(target_arch = "x86_64")]
+pub fn settle() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn settle() {
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+/// Se rompe a proposito, para que el kernel lo vea y lo cuente.
+///
+/// En un nucleo propio no hay otra forma de decir "esto termino mal": volver seria
+/// decir que termino bien.
+#[cfg(target_arch = "x86_64")]
+pub fn give_up() -> ! {
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn give_up() -> ! {
+    unsafe { core::arch::asm!("udf #0", options(noreturn)) }
+}
+
 /// Deja ese rango listo para **ejecutarse**.
 ///
 /// Lo que trajo el disco llego como datos, y hay maquinas donde el camino de

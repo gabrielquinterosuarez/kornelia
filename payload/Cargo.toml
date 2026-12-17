@@ -28,3 +28,21 @@ verbs = { path = "../verbs" }
 x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false }
 blake2 = { version = "=0.11.0", default-features = false }
+
+# La pila de red. Las cuentas de lugares van aca y no en el codigo porque se fijan al
+# compilarla: una direccion IPv4, la local de IPv6, y la que anuncia el router.
+[dependencies.smoltcp]
+version = "=0.14.0"
+default-features = false
+features = [
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "proto-ipv6-slaac",
+    "socket-udp",
+    "socket-dhcpv4",
+    "auto-icmp-echo-reply",
+    "iface-max-addr-count-4",
+    "iface-max-route-count-4",
+    "iface-neighbor-cache-count-8",
+]

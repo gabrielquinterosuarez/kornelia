@@ -115,9 +115,10 @@ declara el DMA, comprueba la suma y salta.
 ### Y el programa que va a atender por red (D31)
 
 `payload/` también sale a binario plano, pero **puede llevar bibliotecas**: se
-corrige sus propias direcciones al arrancar. Por ahora es el cimiento — trae el
-cifrado de WireGuard, se comprueba contra los vectores de los estándares y dice
-cómo le fue. Se compila una sola vez: las claves y la red se escriben después, en
+corrige sus propias direcciones al arrancar. Deja una copia suya en un núcleo
+propio, consigue dirección (IPv4 por DHCP o fija, IPv6 anunciada por el router o
+fija) y escucha un puerto. **Todavía no le contesta a nadie**: falta el túnel, y
+hasta que esté no se abre nada. Sin configurar, ni arranca. Se compila una sola vez: las claves y la red se escriben después, en
 un hueco fijo del archivo, sin recompilar. El mismo archivo sirve grabado en el
 disco o como `blob.bin`.
 

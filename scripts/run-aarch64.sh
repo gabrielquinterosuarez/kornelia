@@ -159,7 +159,7 @@ exec qemu-system-aarch64 \
     `# esta tomado, QEMU no arranca.` \
     `#` \
     `# Todo lo que sigue dice en que bus va: con dos raices, QEMU elige la otra.` \
-    -netdev "user,id=net,hostfwd=udp::${NETPORT:-15556}-10.0.2.15:5555" \
+    -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15556}-10.0.2.15:5555}" \
     -device e1000,netdev=net,bus=pcie.0 \
     `# Una pantalla. La maquina 'virt' no trae ninguna por omision —a diferencia` \
     `# de q35, que trae VGA— asi que sin esto el firmware no informa framebuffer` \

@@ -17,12 +17,14 @@ bien" cuando quiza los dos esten mal de la misma manera.
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import select
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import termios
@@ -1777,7 +1779,6 @@ def test_errors(proc, timeout, arch):
     refused("un tope donde no entra nada", "no-room", "mem.claim", bytes=4096, below=2048)
 
     # El buzon mal armado, de las cuatro formas.
-    import struct
     ch = verb("describe", what=["channel"])[1]["channel"]
     L = ch["layout"]
     for label, expected, magic, version, capacity in (
@@ -1873,7 +1874,6 @@ def test_hostile(proc, timeout, arch, qmp_path):
     solo arranque, porque de eso se trata: despues de cada uno la maquina tiene que
     seguir contestando, y el cable tiene que seguir siendo un cable (D17).
     """
-    import struct
     failures = []
     n = 3000
 
@@ -4604,7 +4604,6 @@ def test_transport(proc, timeout, arch, port):
     propio nucleo. El cable se usa solo para armar todo y para preguntar
     despues, que es justo lo que D17 dice que tiene que seguir andando.
     """
-    import struct
     failures = []
 
     def ask_verb(n, verb, args):
@@ -4847,6 +4846,283 @@ def test_transport(proc, timeout, arch, port):
             print(f"  FALLA: {f}")
         return 1
     print("  transporte: ok")
+    return 0
+
+
+# --- El programa que se queda atendiendo (D31) -------------------------------
+#
+# Corre en un nucleo propio y no tiene por donde hablar: deja escrito en su memoria
+# como va, y se lo lee desde aca. El orden es el de `payload/src/status.rs`.
+STATUS_MAGIC = b"KORNENET"
+STATUS_FIELDS = [
+    ("magic", "8s"), ("state", "I"), ("stop", "I"), ("link", "I"), ("panics", "I"),
+    ("mac", "6s"), ("v4_prefix", "B"), ("v6_prefix", "B"), ("v4", "4s"), ("port", "I"),
+    ("v6", "16s"), ("local", "16s"), ("received", "Q"), ("sent", "Q"),
+    ("dropped", "Q"), ("heard", "Q"), ("turns", "Q"),
+]
+STATUS_FORMAT = "<" + "".join(kind for _, kind in STATUS_FIELDS)
+RESIDENT_RUNNING, RESIDENT_STOPPED = 2, 3
+
+
+class Resident:
+    """El programa residente, visto desde el cable."""
+
+    def __init__(self, ask_verb):
+        self.ask = ask_verb
+        self.handle = self.off = None
+
+    def find(self):
+        """Busca su marca en lo que hay reclamado.
+
+        No hace falta haber visto el arranque: lo mismo sirve enganchandose a una
+        maquina que lleva dias andando.
+        """
+        ok, d = self.ask(900, "describe", {"what": ["claims"]})
+        for c in (d.get("claims") or []) if ok else []:
+            if c["kind"] != "free" or c["user"]:
+                continue
+            for off in range(0, min(c["bytes"], 1 << 20), 4096):
+                ok, r = self.ask(901, "mem.read",
+                                 {"handle": c["handle"], "off": off, "len": 8})
+                if ok and r["bytes"] == STATUS_MAGIC:
+                    self.handle, self.off = c["handle"], off
+                    return True
+        return False
+
+    def status(self):
+        size = struct.calcsize(STATUS_FORMAT)
+        ok, r = self.ask(902, "mem.read",
+                         {"handle": self.handle, "off": self.off, "len": size})
+        if not ok:
+            return None
+        values = struct.unpack(STATUS_FORMAT, r["bytes"])
+        return dict(zip((name for name, _ in STATUS_FIELDS), values))
+
+    def wait(self, want, seconds):
+        """Espera a que se cumpla. Devuelve si se cumplio, y lo ultimo que vio."""
+        deadline = time.time() + seconds
+        while True:
+            now = self.status()
+            if now and want(now):
+                return True, now
+            if time.time() > deadline:
+                return False, now
+            time.sleep(0.05)
+
+    def tell(self, what):
+        self.ask(903, "mem.write", {"handle": self.handle, "off": self.off + 12,
+                                    "bytes": struct.pack("<I", what), "width": 4})
+
+
+def inet_sum(data):
+    data += bytes(len(data) % 2)
+    total = sum(struct.unpack(f">{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+class Cable:
+    """La otra punta del cable de red, paquete por paquete.
+
+    Con la red de QEMU no se puede mandar un paquete cualquiera: arma los suyos. Aca
+    la otra punta es un socket, asi que se le puede mandar **lo que sea** a la placa, que
+    es lo que puede hacer cualquiera que este en la misma red.
+    """
+    MAC = bytes([2, 0, 0, 0, 0, 1])
+    EVERYONE = bytes([0xFF] * 6)
+    V4 = bytes([10, 9, 0, 1])
+    V6 = ipaddress.ip_address("fe80::1").packed
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.there = pick_udp_port()
+        here = self.sock.getsockname()[1]
+        self.netdev = f"socket,id=net,udp=127.0.0.1:{here},localaddr=127.0.0.1:{self.there}"
+
+    def send(self, frame):
+        self.sock.sendto(frame, ("127.0.0.1", self.there))
+
+    def ask(self, frame, is_reply, seconds=5.0):
+        """Manda y espera la respuesta, insistiendo: es una red, y se puede perder."""
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            self.send(frame)
+            self.sock.settimeout(0.5)
+            try:
+                while True:
+                    got = self.sock.recv(4096)
+                    if is_reply(got):
+                        return got
+            except socket.timeout:
+                pass
+        return None
+
+    def ping4(self, mac, target):
+        icmp = bytes([8, 0, 0, 0, 0x4B, 0x4F, 0, 1]) + b"are you there?"
+        icmp = icmp[:2] + struct.pack(">H", inet_sum(icmp)) + icmp[4:]
+        ip = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(icmp), 1, 0, 64, 1, 0)
+        ip += self.V4 + target
+        ip = ip[:10] + struct.pack(">H", inet_sum(ip)) + ip[12:]
+        frame = mac + self.MAC + b"\x08\x00" + ip + icmp
+        # Preguntarle por la suya le ensena la nuestra: para contestar la necesita.
+        self.send(arp_request(self.MAC, target, self.V4))
+        return self.ask(frame, lambda f: f[12:14] == b"\x08\x00" and f[23] == 1
+                        and f[26:30] == target and f[34] == 0 and f[42:56] == icmp[8:])
+
+    def icmp6(self, mac, src, dst, icmp):
+        pseudo = src + dst + struct.pack(">II", len(icmp), 58)
+        icmp = icmp[:2] + struct.pack(">H", inet_sum(pseudo + icmp)) + icmp[4:]
+        return (mac + self.MAC + b"\x86\xdd" + struct.pack(">IHBB", 6 << 28, len(icmp), 58, 255)
+                + src + dst + icmp)
+
+    def who_has6(self, target):
+        """La pregunta de IPv6 por una direccion: va a un grupo, no a todos."""
+        group = ipaddress.ip_address("ff02::1:ff00:0").packed[:13] + target[13:]
+        ask = bytes([135, 0, 0, 0, 0, 0, 0, 0]) + target + bytes([1, 1]) + self.MAC
+        frame = self.icmp6(b"\x33\x33" + group[12:], self.V6, group, ask)
+        got = self.ask(frame, lambda f: f[12:14] == b"\x86\xdd" and f[54] == 136
+                       and f[62:78] == target)
+        return got and got[80:86]
+
+    def ping6(self, mac, target):
+        echo = bytes([128, 0, 0, 0, 0x4B, 0x4F, 0, 1]) + b"are you there?"
+        return self.ask(self.icmp6(mac, self.V6, target, echo),
+                        lambda f: f[12:14] == b"\x86\xdd" and f[54] == 129
+                        and f[22:38] == target and f[62:76] == echo[8:])
+
+    def announce(self, prefix, prefix_len):
+        """Se hace pasar por router. En una red de verdad lo puede hacer cualquiera."""
+        everyone = ipaddress.ip_address("ff02::1").packed
+        said = bytes([134, 0, 0, 0, 64, 0]) + struct.pack(">HII", 1800, 0, 0)
+        said += bytes([3, 4, prefix_len, 0xC0]) + struct.pack(">III", 3600, 3600, 0)
+        said += ipaddress.ip_address(prefix).packed
+        self.send(self.icmp6(bytes([0x33, 0x33, 0, 0, 0, 1]), self.V6, everyone, said))
+
+
+def test_resident(proc, timeout, arch, port, cable):
+    """El programa consigue direccion solo, escucha, y no le abre a nadie (D31)."""
+    failures = []
+
+    def ask_verb(n, verb, args):
+        resp, _ = ask(proc, [n, verb, args], timeout)
+        _, ok, load = resp
+        return ok, load
+
+    def check(good, why):
+        if not good:
+            failures.append(why)
+        return good
+
+    r = Resident(ask_verb)
+    if not r.find():
+        print("  FALLA: no hay ningun programa atendiendo: mirar que dejo el blob")
+        return 1
+    ok, s = r.wait(lambda s: s["state"] == RESIDENT_RUNNING, 10)
+    if not ok:
+        print(f"  FALLA: no llego a estar andando: {s}")
+        return 1
+    print(f"  atendiendo en su nucleo, placa {s['mac'].hex(':')}, puerto {s['port']}")
+    show4 = lambda s: f"{ipaddress.ip_address(s['v4'])}/{s['v4_prefix']}"
+    show6 = lambda s: f"{ipaddress.ip_address(s['v6'])}/{s['v6_prefix']}"
+
+    if cable is None:
+        # Contra la red que arma QEMU: ahi hay quien reparta direcciones de verdad.
+        ok, s = r.wait(lambda s: any(s["v4"]) and any(s["v6"]), 30)
+        print(f"  consiguio sola: IPv4 {show4(s)}, IPv6 {show6(s)}")
+        check(show4(s) == "10.0.2.15/24", f"DHCP no le dio la que reparte QEMU: {show4(s)}")
+        check(s["v6"][:8] == ipaddress.ip_address("fec0::").packed[:8] and s["v6_prefix"] == 64,
+              f"la IPv6 no sale del prefijo que anuncia el router: {show6(s)}")
+
+        # Llegar, llega; contestar, no.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(1.0)
+        before = s["heard"]
+        for i in range(20):
+            sock.sendto(enc([i, "describe", {}]), ("127.0.0.1", port))
+            time.sleep(0.01)
+        ok, s = r.wait(lambda s: s["heard"] >= before + 20, 10)
+        check(ok, f"se mandaron 20 datagramas y vio {s['heard'] - before}")
+        try:
+            sock.recv(2048)
+            failures.append("le contesto a alguien sin clave")
+        except socket.timeout:
+            print(f"  le golpearon {s['heard'] - before} veces la puerta y no contesto ninguna")
+        sock.close()
+    else:
+        ok, s = r.wait(lambda s: any(s["v4"]) and any(s["local"]), 5)
+        v4, local = s["v4"], s["local"]
+        # Primero una ida y vuelta: hasta que el enlace levanta, lo que se mande se
+        # pierde, y un ataque que no llego se ve igual que uno que no hizo nada.
+        got = cable.ask(arp_request(cable.MAC, v4, cable.V4),
+                        lambda f: f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x02"
+                        and f[28:32] == v4)
+        check(got and got[22:28] == s["mac"], "no contesta de quien es su IPv4")
+        # Sin IPv6 de afuera es que la espera de un router, y el router somos nosotros:
+        # el caso en que un anuncio falso **se lee**.
+        waits_router = not any(s["v6"])
+        if waits_router:
+            # Primero los dos falsos. Si uno entrara, ya no habria con quien seguir.
+            for _ in range(3):
+                cable.announce("ff0e::", 64)
+                cable.announce("2001:db8::", 200)
+            time.sleep(0.5)
+            _, s = r.wait(lambda s: True, 1)
+            check(s["dropped"] >= 6, f"los anuncios falsos no llegaron a probarse: {s}")
+            check(not any(s["v6"]), f"le creyo a un router falso: {show6(s)}")
+
+        def have_v6(s):
+            if waits_router and not any(s["v6"]):
+                cable.announce("2001:db8:0:7::", 64)
+            return any(s["v6"])
+        ok, s = r.wait(have_v6, 10)
+        check(ok, "no se armo una IPv6 con lo que anuncia el router")
+        print(f"  IPv4 {show4(s)} fija, IPv6 {show6(s)}"
+              f" {'con el prefijo del router' if waits_router else 'fija'}")
+        check(cable.ping4(s["mac"], v4), "no contesta un ping por IPv4")
+        for name, one in (("local", local), ("de afuera", s["v6"])):
+            check(cable.who_has6(one) == s["mac"], f"no contesta de quien es su IPv6 {name}")
+            check(cable.ping6(s["mac"], one), f"no contesta un ping por su IPv6 {name}")
+        if not failures:
+            print("  contesta por las tres: ARP, vecinos de IPv6, y ping por las dos")
+
+        # Y paquetes de cualquier largo con cualquier cosa adentro.
+        for size in (1, 13, 14, 15, 33, 54, 60, 200, 1514, 1600, 3000):
+            for kind in (b"\x08\x00", b"\x86\xdd", b"\x08\x06"):
+                cable.send((s["mac"] + cable.MAC + kind + os.urandom(3000))[:size])
+                time.sleep(0.002)
+        check(cable.ping4(s["mac"], v4), "dejo de contestar despues de paquetes hostiles")
+        _, s = r.wait(lambda s: True, 1)
+        check(s["panics"] == 0, f"entro en panico {s['panics']} veces")
+        if not failures:
+            print("  y sigue en pie despues de "
+                  f"{'routers falsos y ' if waits_router else ''}paquetes rotos")
+
+    # Que se levante si entra en panico, con la misma direccion.
+    was = (s["v4"], s["v6"])
+    r.tell(2)
+    ok, s = r.wait(lambda s: (cable is None or have_v6(s))
+                   and s["panics"] == 1 and s["state"] == RESIDENT_RUNNING
+                   and (s["v4"], s["v6"]) == was and s["turns"] > 0, 30)
+    if check(ok, f"no se levanto despues de un panico: {s}"):
+        print("  entro en panico a proposito y se levanto solo, con las mismas direcciones")
+    if cable is not None:
+        check(cable.ping4(s["mac"], s["v4"]), "se levanto del panico pero no contesta")
+
+    r.tell(1)
+    ok, s = r.wait(lambda s: s["state"] == RESIDENT_STOPPED, 5)
+    check(ok, "no paro cuando se le dijo")
+    ok, d = ask_verb(904, "describe", {"what": ["cores", "cable"]})
+    check(ok and [c["state"] for c in d["cores"]] == ["idle"], f"su nucleo no quedo libre: {d}")
+    check(ok and d["cable"]["dropped"] == 0, "se perdieron bytes del cable")
+
+    print()
+    if failures:
+        for f in failures:
+            print(f"  FALLA: {f}")
+        return 1
+    print("  residente: ok")
     return 0
 
 
@@ -5535,7 +5811,6 @@ def test_mailbox(proc, timeout):
     El agente de verdad va a llenar ese buzon desde su driver de red. Aca lo
     llenamos con mem.write, que para el kernel es indistinguible.
     """
-    import struct
     failures = []
 
     def ask_verb(n, verb, args):
@@ -5937,6 +6212,10 @@ def main():
                     help="reclama los otros nucleos y los arranca")
     ap.add_argument("--memory", action="store_true",
                     help="prueba el lazo completo: claim, write, read, release")
+    ap.add_argument("--resident", action="store_true",
+                    help="mira al programa que se quedo atendiendo en su nucleo (D31)")
+    ap.add_argument("--own-cable", action="store_true",
+                    help="con --resident: ser la otra punta del cable de red")
     args = ap.parse_args()
 
     # El blob de prueba no solo corre: **le pide memoria al kernel** por la
@@ -5994,6 +6273,9 @@ def main():
     # "la maquina no bootea", que no se parece en nada a su causa.
     netport = int(env.get("NETPORT") or pick_udp_port())
     env["NETPORT"] = str(netport)
+    other_end = Cable() if args.own_cable else None
+    if other_end:
+        env["NETDEV"] = other_end.netdev
     # Y por donde se le pide a QEMU la foto de la pantalla.
     qmp_path = env.get("QMP") or os.path.join(SCRATCH, f"qmp-{args.arch}-{os.getpid()}.sock")
     env["QMP"] = qmp_path
@@ -6129,6 +6411,9 @@ def main():
             print(f"\n== el kernel contesta el protocolo POR LA RED"
                   f" (puerto {netport}) ==")
             rc |= test_transport(proc, args.timeout, args.arch, netport)
+        if args.resident:
+            print("\n== un programa atiende por red, y todavia no le abre a nadie (D31) ==")
+            rc |= test_resident(proc, args.timeout, args.arch, netport, other_end)
         if args.persist or args.persist_check:
             titulo = ("comprobar que lo grabado sobrevivio al reinicio"
                       if args.persist_check else "grabar un programa en el disco")

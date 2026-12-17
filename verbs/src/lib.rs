@@ -10,3 +10,4 @@
 pub mod cbor;
 pub mod gate;
 pub mod kernel;
+pub mod pcie;

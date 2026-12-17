@@ -154,7 +154,8 @@ exec qemu-system-x86_64 \
     `# hostfwd: el host puede mandarle datagramas al agente. Es lo que permite` \
     `# probar el camino de vuelta contra un par de verdad en vez de contra` \
     `# nosotros mismos. NETPORT= lo cambia, para correr las dos a la vez.` \
-    -nic "user,model=e1000,hostfwd=udp::${NETPORT:-15555}-10.0.2.15:5555" \
+    -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15555}-10.0.2.15:5555}" \
+    -device e1000,netdev=net \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file=target/OVMF_VARS-x86_64.fd \
     -drive format=raw,file=fat:rw:target/esp-x86_64 \

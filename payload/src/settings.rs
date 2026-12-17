@@ -14,6 +14,8 @@
 //!  24  lo escrito
 //! ```
 
+use verbs::cbor::Reader;
+
 /// En que byte del archivo esta. Lo hace cumplir `payload.ld`.
 pub const OFFSET: usize = 4096;
 /// Cuanto mide entero.
@@ -68,9 +70,111 @@ pub fn read(slot: &[u8]) -> Settings<'_> {
     }
 }
 
+/// Que direccion IPv4 usar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V4 {
+    Off,
+    /// La que reparta la red.
+    Dhcp,
+    Fixed { address: [u8; 4], prefix: u8, router: Option<[u8; 4]> },
+}
+
+/// Y que direccion IPv6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V6 {
+    Off,
+    /// El router anuncia la primera mitad y la otra la pone la placa (SLAAC).
+    Auto,
+    Fixed { address: [u8; 16], prefix: u8, router: Option<[u8; 16]> },
+}
+
+/// Lo que el instalador decidio sobre la red.
+///
+/// Viaja en CBOR, como todo aca: `{"v4": ..., "v6": ..., "port": ...}`. Donde dice
+/// `...` va `"off"`, `"auto"`, o un mapa con `address`, `prefix` y, si hay, `router`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    pub v4: V4,
+    pub v6: V6,
+    pub port: u16,
+}
+
+/// `None` si falta algo o algo no tiene sentido. **No se completa nada**: una
+/// direccion mal escrita que se reemplaza sola por otra cosa deja a la maquina en un
+/// lugar donde nadie la busca.
+pub fn network(written: &[u8]) -> Option<Network> {
+    let look = |key: &str| {
+        let mut r = Reader::new(written);
+        r.find(key)?;
+        Some(r.rest())
+    };
+    let v4 = match choice(look("v4")?)? {
+        Choice::Off => V4::Off,
+        Choice::Auto => V4::Dhcp,
+        Choice::Fixed { address, prefix, router } => {
+            let address: [u8; 4] = address.try_into().ok()?;
+            let router = router.map(<[u8; 4]>::try_from).transpose().ok()?;
+            let usable = |a: &[u8; 4]| a[0] != 0 && a[0] != 127 && a[0] < 224;
+            if prefix > 32 || !usable(&address) || router.is_some_and(|r| !usable(&r)) {
+                return None;
+            }
+            V4::Fixed { address, prefix, router }
+        }
+    };
+    let v6 = match choice(look("v6")?)? {
+        Choice::Off => V6::Off,
+        Choice::Auto => V6::Auto,
+        Choice::Fixed { address, prefix, router } => {
+            let address: [u8; 16] = address.try_into().ok()?;
+            let router = router.map(<[u8; 16]>::try_from).transpose().ok()?;
+            // Multicast, la vacia y la propia no son direcciones de nadie.
+            let usable = |a: &[u8; 16]| a[0] != 0xFF && a[..15] != [0; 15];
+            if prefix > 128 || !usable(&address) || router.is_some_and(|r| !usable(&r)) {
+                return None;
+            }
+            V6::Fixed { address, prefix, router }
+        }
+    };
+    let port = u16::try_from(Reader::new(look("port")?).uint()?).ok()?;
+    if port == 0 || (v4 == V4::Off && v6 == V6::Off) {
+        return None;
+    }
+    Some(Network { v4, v6, port })
+}
+
+enum Choice<'a> {
+    Off,
+    Auto,
+    Fixed { address: &'a [u8], prefix: u8, router: Option<&'a [u8]> },
+}
+
+fn choice(value: &[u8]) -> Option<Choice<'_>> {
+    match Reader::new(value).text() {
+        Some(b"off") => return Some(Choice::Off),
+        Some(b"auto") => return Some(Choice::Auto),
+        Some(_) => return None,
+        None => {}
+    }
+    let look = |key: &str| {
+        let mut r = Reader::new(value);
+        r.find(key)?;
+        Some(r)
+    };
+    let router = match look("router") {
+        Some(mut r) => Some(r.bytes()?),
+        None => None,
+    };
+    Some(Choice::Fixed {
+        address: look("address")?.bytes()?,
+        prefix: u8::try_from(look("prefix")?.uint()?).ok()?,
+        router,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verbs::cbor::Writer;
 
     #[test]
     fn an_untouched_slot_is_not_a_configured_one() {
@@ -101,5 +205,77 @@ mod tests {
         no_magic[0] = 0;
         assert_eq!(read(&no_magic), Settings::Unreadable);
         assert_eq!(read(&[]), Settings::Unreadable);
+    }
+
+    fn written(build: impl FnOnce(&mut Writer<256>)) -> std::vec::Vec<u8> {
+        let mut w = Writer::<256>::new();
+        build(&mut w);
+        w.done().unwrap().to_vec()
+    }
+
+    #[test]
+    fn both_automatic() {
+        let got = network(&written(|w| {
+            w.map(3);
+            w.text("v4");
+            w.text("auto");
+            w.text("v6");
+            w.text("auto");
+            w.text("port");
+            w.uint(51820);
+        }));
+        assert_eq!(got, Some(Network { v4: V4::Dhcp, v6: V6::Auto, port: 51820 }));
+    }
+
+    fn fixed_v4(address: &[u8], prefix: u64) -> Option<Network> {
+        network(&written(|w| {
+            w.map(3);
+            w.text("port");
+            w.uint(1);
+            w.text("v6");
+            w.text("off");
+            w.text("v4");
+            w.map(3);
+            w.text("prefix");
+            w.uint(prefix);
+            w.text("address");
+            w.blob(address);
+            w.text("router");
+            w.blob(&[10, 0, 0, 1]);
+        }))
+    }
+
+    #[test]
+    fn a_fixed_address_that_makes_no_sense_is_refused() {
+        let good = V4::Fixed { address: [10, 0, 0, 7], prefix: 24, router: Some([10, 0, 0, 1]) };
+        assert_eq!(fixed_v4(&[10, 0, 0, 7], 24).unwrap().v4, good);
+        assert_eq!(fixed_v4(&[10, 0, 0, 7], 33), None);
+        assert_eq!(fixed_v4(&[10, 0, 0, 7], 256 + 24), None);
+        assert_eq!(fixed_v4(&[224, 0, 0, 1], 24), None);
+        assert_eq!(fixed_v4(&[0, 0, 0, 0], 24), None);
+        assert_eq!(fixed_v4(&[10, 0, 0], 24), None);
+    }
+
+    #[test]
+    fn nothing_is_filled_in_for_whoever_wrote_it() {
+        // Sin puerto, y con las dos apagadas: en ninguno de los dos casos hay red.
+        assert_eq!(network(&written(|w| {
+            w.map(2);
+            w.text("v4");
+            w.text("auto");
+            w.text("v6");
+            w.text("auto");
+        })), None);
+        assert_eq!(network(&written(|w| {
+            w.map(3);
+            w.text("v4");
+            w.text("off");
+            w.text("v6");
+            w.text("off");
+            w.text("port");
+            w.uint(1);
+        })), None);
+        assert_eq!(network(b""), None);
+        assert_eq!(network(b"prueba"), None);
     }
 }

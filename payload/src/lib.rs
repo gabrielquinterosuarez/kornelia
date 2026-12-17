@@ -4,5 +4,10 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
+pub mod filter;
+pub mod net;
 pub mod selftest;
 pub mod settings;

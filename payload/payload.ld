@@ -55,6 +55,8 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     }
+    /* Hasta donde hay que copiarlo para llevarlo a otro lado (`launch.rs`). */
+    __image_end = .;
 
     /DISCARD/ : {
         *(.interp) *(.gnu.version*)

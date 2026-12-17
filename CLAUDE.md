@@ -444,17 +444,20 @@ cubría todavía:
    está (D19): el blob es un cargador, así que la red va en el payload y no en el blob.
    **El programa compilado y con bibliotecas ya está** (`payload/`): se relocaliza solo, así
    que a él **no** le caben las reglas del blob (puede tener GOT y `.bss`). Trae el cifrado
-   comprobado y el hueco para las claves. Falta, en este orden: el driver y la pila de red
-   (`smoltcp`; IPv4 por DHCP o fija, IPv6 por SLAAC o fija), el túnel, y recién al final el
-   protocolo — así nunca queda abierto sin clave.
+   comprobado y el hueco para las claves. **Y la red ya anda**: se copia a un núcleo propio,
+   consigue dirección (IPv4 por DHCP o fija, IPv6 por SLAAC o fija) y escucha un puerto sin
+   contestarle a nadie. Falta, en este orden: el túnel, y recién al final el protocolo — así
+   nunca queda abierto sin clave.
+
+   **Cuando el blob termina, la ventanilla se cierra**: la copia que queda en el núcleo no
+   puede pedir ningún verbo. Todo —placa, memoria, DMA, núcleo— se pide antes (`launch.rs`).
+   Lo mismo va a valer para el buzón de `listen`.
 
    Ojo con el cifrado: las bibliotecas eligen solas la versión con registros anchos si el
    procesador los tiene, y acá no los habilitó nadie. `build-payload.sh` fuerza las portables.
 
-   **El driver de la placa es una traducción; el transporte no del todo.** Hoy la
-   cabecera de las respuestas la arma el cliente una vez sola, así que el bucle ya sabe a
-   quién contestarle. Sin cliente, la máquina tiene que responder ARP y sacar de cada
-   pedido a quién contestarle.
+   Queda sin resolver **cómo se entera uno de la dirección** que le dio DHCP: el programa no
+   tiene por dónde hablar, y hoy se lee de su memoria por el cable (`client.py --resident`).
 2. **Correrlo en una máquina de verdad.** Todo lo que dice este archivo está comprobado en
    QEMU y nada en silicio. Lo que se sabía que iba a fallar está arreglado; falta lo que
    no se sabe.
@@ -486,6 +489,13 @@ cubría todavía:
 Bugs que aparecieron una vez, no se ven venir, y **no se parecen a su causa**.
 Están acá para no volver a pagarlos:
 
+- **Una biblioteca probada no está probada contra un enemigo.** `smoltcp` 0.14 entra en pánico
+  con un anuncio de router de prefijo multicast, o de más de 128 bits: un solo paquete, de
+  cualquiera en la red y sin clave. Apareció leyéndola, antes de usarla. Se frena adelante
+  (`payload/src/filter.rs`), y aparte un pánico vuelve a empezar en vez de matar. La prueba
+  que lo cubre tampoco probaba nada al principio: con IPv6 fija el anuncio se ignora, y
+  mandado antes de que levante el enlace se pierde. En los dos casos "no pasó nada" se ve igual
+  que "aguantó"; por eso exige haber visto los paquetes descartados.
 - **El controlador anuncia una sola interrupción: la más prioritaria de las que esperan.** Un
   handler colgado con las comunes tapadas se tenía que cortar por la otra línea, y no pasaba
   nada. Había llegado un byte del cable, que era la más prioritaria: quedaba esperando detrás de
@@ -726,6 +736,9 @@ SOCKET=/tmp/kornelia.sock ./scripts/run-x86_64.sh &   # el cable sale por un soc
 ./scripts/client.py --smp 4 --on-core   # mandar el codigo a otro nucleo
 ./scripts/client.py --net           # el driver de red: un ARP de ida y vuelta
 ./scripts/client.py --udp           # un datagrama del host al agente y la vuelta
+./scripts/build-payload.sh x86_64   # el programa que atiende solo (D31), y configurarlo:
+./scripts/fill-settings.py target/payload-x86_64.bin /tmp/red.bin --v4 auto --v6 auto --port 5555
+BLOB=/tmp/red.bin ./scripts/client.py --resident     # que direccion consiguio
 ./scripts/client.py --transport     # D5: el kernel contesta el protocolo por red
 ./scripts/client.py --hostile       # todo lo que alguna vez dejo muda la maquina
 ./scripts/client.py --qemu "-m 8G" --memory          # con otra maquina

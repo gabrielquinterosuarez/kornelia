@@ -32,7 +32,7 @@
 mod nvme;
 
 use core::panic::PanicInfo;
-use verbs::{gate, kernel};
+use verbs::{gate, kernel, pcie};
 
 /// Lo que deja si su propia direccion no tiene sentido. Distinguirlo importa:
 /// significa que el acuerdo de entrada cambio, y eso no se ve como una falla — se
@@ -62,9 +62,6 @@ const NO_PAYLOAD: u64 = 0xB105;
 /// disco primero: el driver de disco es el unico que sirve para todos.
 const NVME_CLASS: u32 = 0x01_08_02;
 
-/// Cuanto ocupa la ventana de configuracion de un bus.
-const BUS_WINDOW: u64 = 1 << 20;
-
 /// Por donde entra. Tiene que ser lo primero del binario porque el kernel salta
 /// al byte cero; de eso se encarga `blob.ld`.
 ///
@@ -87,107 +84,6 @@ pub extern "C" fn blob_entry(base: u64) -> ! {
     run(base)
 }
 
-/// Recorre PCIe y devuelve el primer NVMe: como lo nombra el bus, y donde estan
-/// sus registros.
-///
-/// **No alcanza con mirar el primer bus.** En una maquina de verdad el disco suele
-/// colgar de un puente, en un bus propio, y en el cero no hay ninguno. Se empieza
-/// por el primero y cada puente que aparece suma el que tiene del otro lado.
-///
-/// Y si asi no aparece, los demas. Una maquina grande tiene **varias raices**, y a
-/// las otras no se llega por ningun puente de esta: cuales son lo dice ACPI en un
-/// lenguaje que no se interpreta, asi que se miran todos. Cuesta, y por eso va
-/// segundo.
-fn find_nvme(k: &mut kernel::Session, pcie: &kernel::Bus) -> Option<(u64, u64)> {
-    // Que buses falta mirar, un bit cada uno. Cuatro numeros y no un arreglo: son
-    // 256 bits, y poner un arreglo en cero puede terminar en un `memset`, que en
-    // un blob no existe.
-    let (mut b0, mut b1, mut b2, mut b3) = (0u64, 0u64, 0u64, 0u64);
-    let mark = |words: (&mut u64, &mut u64, &mut u64, &mut u64), bus: u64| {
-        let bit = 1u64 << (bus % 64);
-        match bus / 64 {
-            0 => *words.0 |= bit,
-            1 => *words.1 |= bit,
-            2 => *words.2 |= bit,
-            _ => *words.3 |= bit,
-        }
-    };
-    mark((&mut b0, &mut b1, &mut b2, &mut b3), pcie.first);
-
-    let mut bus = pcie.first;
-    let mut everywhere = false;
-    loop {
-        if bus > pcie.last {
-            if everywhere {
-                return None;
-            }
-            everywhere = true;
-            bus = pcie.first;
-        }
-        let word = match bus / 64 {
-            0 => b0,
-            1 => b1,
-            2 => b2,
-            _ => b3,
-        };
-        // En la segunda vuelta, justo los que la primera salteo.
-        if (word & (1 << (bus % 64)) == 0) != everywhere {
-            bus += 1;
-            continue;
-        }
-        let cfg = k.claim_at(pcie.base + (bus - pcie.first) * BUS_WINDOW, BUS_WINDOW)?;
-        let mut slot = 0u64; // dispositivo y funcion juntos
-        while slot < 256 {
-            let at = slot << 12;
-            // Un lugar vacio del bus se lee como todos unos: no hay nadie que
-            // conteste y el bus devuelve eso en vez de fallar.
-            let who = k.read_u32(cfg.handle, at).unwrap_or(0xFFFF_FFFF);
-            if who == 0xFFFF_FFFF || who == 0 {
-                // Sin la funcion cero no hay ninguna de las otras.
-                slot += if slot % 8 == 0 { 8 } else { 1 };
-                continue;
-            }
-            let class = k.read_u32(cfg.handle, at + 8).unwrap_or(0) >> 8;
-            let header = k.read_u32(cfg.handle, at + 12).unwrap_or(0) >> 16;
-
-            if class == NVME_CLASS {
-                // Que responda a accesos de memoria y que pueda ser maestro del
-                // bus: sin lo segundo no puede leer sus propias colas, que viven
-                // en RAM.
-                k.write_u16(cfg.handle, at + 4, 0x0006);
-                let window = bar0(k, cfg.handle, at);
-                k.release(cfg.handle);
-                return Some((bus << 8 | slot, window?));
-            }
-            if header & 0x7F == 1 {
-                // Un puente: del otro lado hay un bus, y su numero lo dice el.
-                let next = k.read_u32(cfg.handle, at + 0x18).unwrap_or(0) >> 8 & 0xFF;
-                if next as u64 > bus && !everywhere {
-                    mark((&mut b0, &mut b1, &mut b2, &mut b3), next as u64);
-                }
-            }
-            // El bit 7 del encabezado dice si tiene mas funciones.
-            slot += if slot % 8 == 0 && header & 0x80 == 0 { 8 } else { 1 };
-        }
-        // La ventana de configuracion se devuelve siempre: encontrar o no
-        // encontrar no cambia que se la habia pedido prestada.
-        k.release(cfg.handle);
-        bus += 1;
-    }
-}
-
-/// Donde tiene sus registros el aparato: su primer BAR.
-///
-/// Un BAR de 64 bits ocupa **dos** ranuras —los bits 2:1 en `10` dicen que la
-/// mitad de arriba esta en la siguiente— y leer solo la primera da una direccion
-/// truncada, que es peor que ninguna.
-fn bar0(k: &mut kernel::Session, cfg: u64, at: u64) -> Option<u64> {
-    let low = k.read_u32(cfg, at + 0x10)?;
-    let wide = (low & 0x6) == 0x4;
-    let high = if wide { k.read_u32(cfg, at + 0x14)? } else { 0 };
-    Some(((high as u64) << 32) | ((low & !0xF) as u64))
-}
-
 fn run(base: u64) -> ! {
     // Que la direccion propia haya llegado se comprueba, no se supone: si el
     // acuerdo de entrada se rompiera, todo lo que sigue apuntaria a cualquier
@@ -196,18 +92,19 @@ fn run(base: u64) -> ! {
         gate::finish(BAD_ENTRY);
     }
 
-    let mut k = kernel::Session::new();
+    let mut k: kernel::Session = kernel::Session::new();
     k.learn_the_clock();
 
     // Lo primero que necesita cualquier driver: donde preguntarle al bus. El
     // kernel publica la ventana de configuracion, no lo que hay conectado (D4).
-    let Some(pcie) = k.pcie() else {
+    let Some(bus) = k.pcie() else {
         gate::finish(NO_PCIE);
     };
-    let Some((bdf, window)) = find_nvme(&mut k, &pcie) else {
+    let wanted = pcie::Wanted { class: NVME_CLASS, models: &[] };
+    let Some(found) = pcie::find(&mut k, &bus, &wanted) else {
         gate::finish(NO_DISK);
     };
-    let Some(mut disk) = nvme::Nvme::start(&mut k, bdf, window) else {
+    let Some(mut disk) = nvme::Nvme::start(&mut k, found.bdf, found.window) else {
         gate::finish(NO_START);
     };
 
