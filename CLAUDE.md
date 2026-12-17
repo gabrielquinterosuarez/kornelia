@@ -447,9 +447,10 @@ cubría todavía:
    que a él **no** le caben las reglas del blob (puede tener GOT y `.bss`). Trae el cifrado
    comprobado y el hueco para las claves. **Y la red ya anda**: se copia a un núcleo propio,
    consigue dirección (IPv4 por DHCP o fija, IPv6 por SLAAC o fija) y escucha un puerto.
-   **Y tiene puerta:** un túnel WireGuard, por el que ya entra el cliente de Linux y adentro
-   contesta un ping. Falta **el protocolo adentro del túnel**: TCP y el buzón de `listen`.
-   Después, el instalador.
+   **Y tiene puerta:** un túnel WireGuard, por el que entra el cliente de Linux, y **adentro
+   se habla el protocolo** por TCP, que el programa pasa al buzón de `listen`. O sea que una
+   máquina arranca sola y se la maneja por la red, con clave. Falta **el instalador**: la
+   página que escribe las claves y arma el pendrive.
 
    **Cuando el blob termina, la ventanilla se cierra**: la copia que queda en el núcleo no
    puede pedir ningún verbo. Todo —placa, memoria, DMA, núcleo— se pide antes (`launch.rs`).
@@ -491,6 +492,12 @@ cubría todavía:
 Bugs que aparecieron una vez, no se ven venir, y **no se parecen a su causa**.
 Están acá para no volver a pagarlos:
 
+- **Cortar una conexión no deja el lugar libre en el acto.** El programa atendía con dos: una
+  para el que está y otra para el que llega. Al cortar al anterior, smoltcp le avisa en la vuelta
+  siguiente, y recién después ese lugar vuelve a escuchar; el que llegaba justo ahí encontraba la
+  puerta cerrada, sin ninguna pista de por qué. Y uno que se conectaba y se iba antes de ser
+  atendido quedaba ocupando el lugar para siempre. Son tres lugares, y el que se fue se atiende
+  igual.
 - **Una biblioteca probada no está probada contra un enemigo.** `smoltcp` 0.14 entra en pánico
   con un anuncio de router de prefijo multicast, o de más de 128 bits: un solo paquete, de
   cualquiera en la red y sin clave. Apareció leyéndola, antes de usarla. Se frena adelante
@@ -742,6 +749,7 @@ SOCKET=/tmp/kornelia.sock ./scripts/run-x86_64.sh &   # el cable sale por un soc
 ./scripts/fill-settings.py target/payload-x86_64.bin /tmp/red.bin --port 5555 --client /tmp/yo.conf
 BLOB=/tmp/red.bin ./scripts/client.py --resident             # que direccion consiguio
 BLOB=/tmp/red.bin ./scripts/client.py --tunnel /tmp/yo.conf  # entrar con el WireGuard de Linux
+./scripts/client.py --connect 10.77.0.1:51820 --console      # con el tunel levantado, hablarle
 ./scripts/client.py --transport     # D5: el kernel contesta el protocolo por red
 ./scripts/client.py --hostile       # todo lo que alguna vez dejo muda la maquina
 ./scripts/client.py --qemu "-m 8G" --memory          # con otra maquina

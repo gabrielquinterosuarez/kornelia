@@ -56,7 +56,9 @@ No es el kernel (D4): usa sólo los once verbos.
 - **Consigue dirección solo**, IPv4 e IPv6, y atiende desde un núcleo propio sin nadie del
   otro lado del cable.
 - **Y deja entrar sólo a quien tiene clave**, por WireGuard. Entra el cliente de cualquier
-  sistema; se prueba contra el del kernel de Linux. Adentro todavía sólo contesta un ping.
+  sistema; se prueba contra el del kernel de Linux.
+- **Y adentro del túnel se habla el protocolo**, el mismo que por el cable. El que se va a
+  mitad de un pedido no le deja nada al que llega, y el que llega corta al que estaba.
 - El kernel le pide **azar al firmware** y lo entrega una sola vez (D32). Sin de dónde
   sacarlo, la red no se abre.
 - Un paquete que lo haga entrar en pánico no lo deja muerto: **se levanta solo**. Y los dos

@@ -444,10 +444,109 @@ impl<const R: usize> Session<R> {
         Some(())
     }
 
+    /// El acuerdo del buzon de `listen`, como lo publica el kernel (D28).
+    pub fn channel(&mut self) -> Option<Channel> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("describe");
+        w.map(1);
+        w.text("what");
+        w.array(1);
+        w.text("channel");
+        let r = self.send(w.done()?)?;
+        let section = r.rest();
+        let in_section = |key: &str| {
+            let mut r = Reader::new(section);
+            r.find("channel")?;
+            r.find(key)?;
+            Some(r)
+        };
+        let mut out = Channel {
+            magic: in_section("magic")?.uint()? as u32,
+            version: in_section("version")?.uint()? as u32,
+            layout: [0; 8],
+            bell: [(0, 0, 0); 2],
+            bells: 0,
+            bell_by_register: false,
+        };
+        let layout = in_section("layout")?.rest();
+        for (i, name) in Channel::FIELDS.iter().enumerate() {
+            let mut r = Reader::new(layout);
+            r.find(name)?;
+            out.layout[i] = r.uint()? as u32;
+        }
+        let bell = in_section("doorbell")?;
+        let bell = bell.rest();
+        let mut how = Reader::new(bell);
+        how.find("how")?;
+        out.bell_by_register = how.text()? == b"msr";
+        let mut writes = Reader::new(bell);
+        writes.find("writes")?;
+        let count = writes.array()?;
+        if count as usize > out.bell.len() {
+            return None;
+        }
+        for i in 0..count as usize {
+            writes.array()?;
+            out.bell[i] = (writes.uint()?, writes.uint()?, writes.uint()? as u8);
+        }
+        out.bells = count as u32;
+        Some(out)
+    }
+
+    /// Le entrega al kernel un buzon armado en ese reclamo, como segundo canal.
+    pub fn listen(&mut self, handle: u64) -> Option<()> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("listen");
+        w.map(1);
+        w.text("handle");
+        w.uint(handle);
+        self.send(w.done()?).map(|_| ())
+    }
+
     /// A que ritmo sube el contador de la maquina. Cero si no lo dice.
     pub fn hz(&self) -> u64 {
         self.hz
     }
+}
+
+/// El acuerdo del buzon, sin nada horneado (D28, P4).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Channel {
+    pub magic: u32,
+    pub version: u32,
+    /// Donde va cada campo, en el orden de `FIELDS`.
+    pub layout: [u32; 8],
+    /// Las escrituras que tocan el timbre: donde, que, y de cuantos bytes.
+    pub bell: [(u64, u64, u8); 2],
+    pub bells: u32,
+    /// Si esas escrituras son a registros del procesador y no a memoria.
+    pub bell_by_register: bool,
+}
+
+impl Channel {
+    pub const FIELDS: [&'static str; 8] = [
+        "magic",
+        "version",
+        "capacity",
+        "request_head",
+        "request_tail",
+        "response_head",
+        "response_tail",
+        "rings",
+    ];
+    pub const CAPACITY: usize = 2;
+    pub const REQUEST_HEAD: usize = 3;
+    pub const REQUEST_TAIL: usize = 4;
+    pub const RESPONSE_HEAD: usize = 5;
+    pub const RESPONSE_TAIL: usize = 6;
+    pub const RINGS: usize = 7;
 }
 
 /// Una espera que se termina.

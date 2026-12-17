@@ -5,6 +5,7 @@
 
 use crate::e1000::{self, E1000};
 use crate::status::{State, Status};
+use crate::mailbox::Mailbox;
 use crate::{entropy, heap, start, SETTINGS};
 use core::hint::black_box;
 use core::ptr::{read_volatile, write_volatile};
@@ -97,11 +98,13 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
     tell!(status, state, State::Running as u32);
 
     let panics = ask!(status, panics);
+    let mut kernel =
+        Mailbox::new(ask!(status, mailbox), ask!(status, capacity) as u32, ask!(status, channel));
     let mut turns = 0u64;
     let mut reported = 0;
     let mut stop = false;
     while !stop {
-        net.step(&mut card, now());
+        net.step(&mut card, now(), &mut kernel);
         turns += 1;
         match ask!(status, stop) {
             0 => {}
@@ -131,6 +134,7 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
         tell!(status, heard, net.heard);
         tell!(status, trusted, net.trusted);
         tell!(status, connected, net.connected(now()) as u64);
+        tell!(status, conversations, net.conversations());
         tell!(status, turns, turns);
         // Estuvo en pie un minuto: los panicos de antes no cuentan para rendirse.
         if at > 60_000 && panics != 0 && ask!(status, panics) == panics {

@@ -6,7 +6,7 @@
 //! Lo que llega al puerto va al tunel, y solo lo que se pudo abrir con la clave de alguien
 //! de la lista sigue adentro. A los demas no se les contesta nada.
 
-use crate::inside::{self, destination_of, Inside};
+use crate::inside::{self, destination_of, Inside, Kernel};
 use crate::random::Random;
 use crate::settings::{Door, Network, V4, V6};
 use crate::tunnel::{Got, Tunnel, OVERHEAD, PLAIN};
@@ -145,7 +145,7 @@ impl Net {
         let port = sockets.add(port);
         let dhcp = (wanted.v4 == V4::Dhcp).then(|| sockets.add(dhcpv4::Socket::new()));
         let inner_seed = u64::from_le_bytes(random.array());
-        let inside = Inside::new(&door, inner_seed, now, &mut room.inside);
+        let inside = Inside::new(&door, wanted.port, inner_seed, now, &mut room.inside);
         let mut tunnel = Tunnel::new(door.secret, random);
         for peer in door.peers {
             if !tunnel.allow(peer) {
@@ -169,7 +169,7 @@ impl Net {
 
     /// Una vuelta: lee lo que llego, contesta lo que haya que contestar, y mira si
     /// cambio la direccion.
-    pub fn step<D: Device>(&mut self, device: &mut D, now: Instant) {
+    pub fn step<D: Device>(&mut self, device: &mut D, now: Instant, kernel: &mut impl Kernel) {
         // De a uno y con tope, en vez de `poll`: ese sigue mientras haya algo, asi que
         // a quien mande sin parar le alcanzaria para que no se haga nada mas. Y lee
         // el puerto recien al final, con lo que no entro ya perdido.
@@ -181,6 +181,7 @@ impl Net {
                 break;
             }
         }
+        self.inside.serve(now, kernel);
         self.say_what_is_inside(now);
         self.chores(now);
         self.iface.poll_egress(now, device, &mut self.sockets);
@@ -256,6 +257,11 @@ impl Net {
         }
     }
 
+    /// Cuantas conversaciones con el kernel hubo.
+    pub fn conversations(&self) -> u64 {
+        self.inside.conversations
+    }
+
     /// Cuantos estan conectados ahora.
     pub fn connected(&self, now: Instant) -> u32 {
         let ms = now.total_millis() as u64;
@@ -306,6 +312,19 @@ mod tests {
     const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
     const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 1];
     const OUR_EUI: [u8; 8] = [0x50, 0x54, 0, 0xFF, 0xFE, 0x12, 0x34, 0x56];
+
+    /// Un kernel al que no le entra nada.
+    struct Nobody;
+    impl Kernel for Nobody {
+        fn ask(&mut self, _: &[u8]) -> usize {
+            0
+        }
+        fn answers(&mut self, _: &mut [u8]) -> usize {
+            0
+        }
+        fn forget_answers(&mut self) {}
+        fn ring(&mut self) {}
+    }
 
     const US: [u8; 32] = [0x11; 32];
     const THEM: [u8; 32] = [0x22; 32];
@@ -414,7 +433,7 @@ mod tests {
 
     fn steps(net: &mut Net, cable: &mut Cable, from_ms: i64) {
         for i in 0..20 {
-            net.step(cable, Instant::from_millis(from_ms + i * 10));
+            net.step(cable, Instant::from_millis(from_ms + i * 10), &mut Nobody);
         }
     }
 
@@ -652,7 +671,7 @@ mod tests {
             }
             cable.to_us.push_back(frame);
             now += roll(50) as i64;
-            net.step(&mut cable, Instant::from_millis(now));
+            net.step(&mut cable, Instant::from_millis(now), &mut Nobody);
             cable.from_us.clear();
             let got = net.addresses();
             leased |= got.v4 != [0; 4];

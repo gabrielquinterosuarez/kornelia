@@ -13,6 +13,7 @@ mod e1000;
 mod entropy;
 mod heap;
 mod launch;
+mod mailbox;
 mod resident;
 mod start;
 mod status;

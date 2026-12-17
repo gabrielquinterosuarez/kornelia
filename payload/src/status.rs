@@ -52,6 +52,8 @@ pub struct Status {
     pub trusted: u64,
     /// Cuantos estan conectados ahora.
     pub connected: u64,
+    /// Cuantas conversaciones con el kernel hubo por la red.
+    pub conversations: u64,
     /// Sube en cada vuelta: si no se mueve, esta trabado.
     pub turns: u64,
     // Lo que sigue se lo deja `launch.rs` antes de arrancar.
@@ -64,4 +66,8 @@ pub struct Status {
     /// De donde sale todo el azar. El residente la cambia por otra apenas la lee: si
     /// vuelve a empezar con la misma, repetiria las claves que ya uso.
     pub seed: [u8; 32],
+    /// El buzon que se le entrego al kernel (D28), y cuanto lleva cada anillo.
+    pub mailbox: u64,
+    pub capacity: u64,
+    pub channel: verbs::kernel::Channel,
 }

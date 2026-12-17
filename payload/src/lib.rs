@@ -12,6 +12,7 @@ pub mod filter;
 pub mod inside;
 pub mod net;
 pub mod random;
+pub mod relay;
 pub mod selftest;
 pub mod settings;
 pub mod tunnel;

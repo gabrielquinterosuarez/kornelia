@@ -4860,7 +4860,7 @@ STATUS_FIELDS = [
     ("mac", "6s"), ("v4_prefix", "B"), ("v6_prefix", "B"), ("v4", "4s"), ("port", "I"),
     ("v6", "16s"), ("local", "16s"), ("received", "Q"), ("sent", "Q"),
     ("dropped", "Q"), ("heard", "Q"), ("trusted", "Q"), ("connected", "Q"),
-    ("turns", "Q"),
+    ("conversations", "Q"), ("turns", "Q"),
 ]
 STATUS_FORMAT = "<" + "".join(kind for _, kind in STATUS_FIELDS)
 RESIDENT_RUNNING, RESIDENT_STOPPED, RESIDENT_NO_RANDOMNESS = 2, 3, 6
@@ -5136,6 +5136,12 @@ def test_resident(proc, timeout, arch, port, cable):
 # --- El tunel, contra el WireGuard de Linux (D31) ----------------------------
 
 
+def port_inside(conf):
+    """En que puerto atiende el kernel adentro del tunel: el mismo que el de afuera, que el
+    archivo del cliente dice. Aca se mira el que se le escribio a la maquina."""
+    return int(re.search(r"Endpoint = .*:(\d+)", open(conf).read()).group(1))
+
+
 def inside_own_network():
     """Se vuelve a ejecutar en una red aparte, donde se puede crear un tunel sin ser
     administrador: ahi adentro no hay nada mas que esto y la maquina emulada.
@@ -5197,7 +5203,116 @@ class LinuxTunnel:
         return int(got.group(1)) if got else 0
 
 
-def test_tunnel(proc, timeout, port, conf, linger):
+class Spoken:
+    """Una conversacion con el kernel por la red, adentro del tunel.
+
+    Presenta lo mismo que el cable —`stdin`, `stdout`— para que se le pueda pedir lo mismo
+    con las mismas funciones.
+    """
+
+    def __init__(self, where, port):
+        self.sock = socket.create_connection((str(where), port), timeout=10)
+        self.sock.settimeout(None)
+        self.stdin = self.sock.makefile("wb", buffering=0)
+        self.stdout = self.sock.makefile("rb", buffering=0)
+
+    def say(self, raw):
+        self.stdin.write(raw)
+
+    def is_cut(self, seconds=5):
+        """Si del otro lado cortaron."""
+        ready, _, _ = select.select([self.sock], [], [], seconds)
+        if not ready:
+            return False
+        try:
+            return self.sock.recv(1) == b""
+        except OSError:
+            return True
+
+    def kill(self):
+        self.sock.close()
+
+
+def test_protocol_inside(arch, machine, port, timeout, r):
+    """El mismo protocolo que por el cable, por la red y adentro del tunel (D31)."""
+    failures = []
+
+    def check(good, why):
+        if not good:
+            failures.append(why)
+        return good
+
+    def verb(talk, n, name, **args):
+        resp, _ = ask(talk, [n, name, args], timeout)
+        return resp[1], resp[2]
+
+    try:
+        talk = Spoken(machine, port)
+    except OSError as e:
+        return [f"no se pudo conectar: {e}; el programa dice {r.status()}"]
+    # La primera vez espera: al arrancar no sabe que quedo en el buzon, y deja pasar el
+    # tiempo en que el kernel tira lo que estuviera a medias.
+    ok, index = verb(talk, 1, "describe")
+    if not check(ok and index.get("arch") == arch, f"no contesto el indice: {index}"):
+        return failures
+    print(f"  por la red, adentro del tunel, el kernel contesta: arch={index['arch']}")
+
+    # Memoria de ida y vuelta, con algo mas largo que un paquete.
+    ok, c = verb(talk, 2, "mem.claim", bytes=8192, user=True)
+    data = os.urandom(6000)
+    verb(talk, 3, "mem.write", handle=c["handle"], bytes=data)
+    ok, back = verb(talk, 4, "mem.read", handle=c["handle"], len=len(data))
+    check(ok and back["bytes"] == data, "lo que se escribio no es lo que se leyo")
+    # Y codigo, que corre en la maquina y no aca.
+    code = PROGRAMS[arch]["ok"][:-len(_ret(arch))]
+    ok, d = verb(talk, 5, "describe", what=["exec"])
+    verb(talk, 6, "mem.write", handle=c["handle"], bytes=code + d["exec"]["return"])
+    ok, ran = verb(talk, 7, "exec", handle=c["handle"], mode="supervised")
+    check(ran.get("registers", {}).get(PROGRAMS[arch]["registro"]) == 0xC0FFEE,
+          f"el codigo no corrio: {ran}")
+    if not failures:
+        print("  y por ahi se reclama memoria, se escribe, se lee y se corre codigo")
+
+    # Medio pedido, y se va. El que llega despues no tiene que completarlo: si lo hiciera,
+    # se escribiria esto en la memoria.
+    marked = os.urandom(64)
+    verb(talk, 8, "mem.write", handle=c["handle"], bytes=marked)
+    half = enc([9, "mem.write", {"handle": c["handle"], "bytes": bytes(64)}])
+    talk.say(half[:-20])
+    # Y un pedido entero al que no se le espera la respuesta.
+    talk.kill()
+    gone = Spoken(machine, port)
+    gone.say(enc([10, "describe", {"what": ["claims"]}]))
+    gone.kill()
+
+    talk = Spoken(machine, port)
+    start = time.time()
+    ok, back = verb(talk, 11, "mem.read", handle=c["handle"], len=64)
+    took = time.time() - start
+    check(ok and back["bytes"] == marked, "el siguiente completo el pedido a medias del anterior")
+    print(f"  el que se fue dejo medio pedido: el siguiente espero {took:.1f} s y no lo completo,"
+          f" ni recibio respuestas ajenas")
+    check(took < 8, f"espero {took:.1f} s")
+
+    # Llega otro mientras este sigue: se corta el anterior, y el nuevo no espera nada.
+    # Este por el mismo camino que usa una persona: `--connect` con la direccion de adentro.
+    other = Attached(f"{machine}:{port}")
+    start = time.time()
+    ok, _ = verb(other, 12, "describe", what=["clock"])
+    check(ok and time.time() - start < 2, "el que llega tiene que esperar al que estaba")
+    check(talk.is_cut(), "el anterior sigue conectado")
+    print("  y si llega otro, el que estaba se corta y el nuevo habla enseguida")
+
+    # Una respuesta que ocupa varios paquetes y mas de lo que entra de una vez en el buzon.
+    ok, big = verb(other, 13, "mem.read", handle=c["handle"], len=8192)
+    check(ok and len(big["bytes"]) == 8192 and big["bytes"][:64] == marked,
+          "una respuesta larga no llego entera")
+    verb(other, 14, "release", handle=c["handle"])
+    other.kill()
+    return failures
+
+
+def test_tunnel(proc, timeout, port, conf, linger, arch):
     """El WireGuard del kernel de Linux entra, y nadie mas (D31)."""
     failures = []
 
@@ -5246,6 +5361,13 @@ def test_tunnel(proc, timeout, port, conf, linger):
     check(us.ping(machine, size=1392) == 3, "no vuelve un paquete del largo maximo")
     check(us.ping(machine, count=200, size=600, seconds=60) == 200, "se pierden paquetes")
 
+    for why in test_protocol_inside(arch, machine, port_inside(conf), timeout, r):
+        failures.append(why)
+    # El que dejo medio pedido, el que no espero la respuesta, el que espero, y el que lo
+    # corto. Que se cuente el segundo es que no quedo ocupando un lugar para siempre.
+    _, s = r.wait(lambda s: s["conversations"] >= 4, 2)
+    check(s["conversations"] == 4, f"se contaron {s['conversations']} conversaciones, eran 4")
+
     if linger:
         # Las claves se cambian solas cada dos minutos, y viven tres. Hablando todo el
         # tiempo no se tiene que notar.
@@ -5268,8 +5390,15 @@ def test_tunnel(proc, timeout, port, conf, linger):
     if check(back > 0, "despues de un panico no se volvio a conectar"):
         print("  y despues de un panico se vuelve a armar solo")
 
-    ok, d = ask_verb(904, "describe", {"what": ["cable"]})
+    # Y despues del panico tambien se puede hablar con el kernel.
+    talk = Spoken(machine, port_inside(conf))
+    resp, _ = ask(talk, [20, "describe", {}], timeout)
+    check(resp[1], "despues de un panico no se puede hablar con el kernel")
+    talk.kill()
+
+    ok, d = ask_verb(904, "describe", {"what": ["cable", "channel"]})
     check(ok and d["cable"]["dropped"] == 0, "se perdieron bytes del cable")
+    check(ok and d["channel"]["lost"] == 0, "el kernel perdio respuestas del buzon")
     print()
     if failures:
         for f in failures:
@@ -6135,6 +6264,18 @@ class Attached:
     """
 
     def __init__(self, path):
+        over_network = re.fullmatch(r"\[?([0-9a-fA-F.:]+?)\]?:(\d+)", path)
+        if over_network:
+            # Por la red, adentro del tunel (D31). Ahi empezar de cero es conectarse de
+            # nuevo: el que atiende del otro lado ya sabe que hacer con lo que dejo el
+            # anterior.
+            self.line = None
+            host, port = over_network.groups()
+            self.sock = socket.create_connection((host, int(port)), timeout=10)
+            self.sock.settimeout(None)
+            self.stdin = self.sock.makefile("wb", buffering=0)
+            self.stdout = self.sock.makefile("rb", buffering=0)
+            return
         if stat.S_ISCHR(os.stat(path).st_mode):
             # Un puerto serie de verdad, del otro lado de un cable de verdad.
             self.line = os.open(path, os.O_RDWR | os.O_NOCTTY)
@@ -6324,7 +6465,8 @@ def main():
                     help="una terminal para hablarle al kernel a mano")
     ap.add_argument("--connect", metavar="SOCKET", nargs="?", const=DEFAULT_SOCKET,
                     help="hablarle a una maquina que ya esta viva, en vez de arrancar una: "
-                         "un socket, o un puerto serie como /dev/ttyUSB0")
+                         "un socket, un puerto serie como /dev/ttyUSB0, o adentro del "
+                         "tunel, como 10.77.0.1:51820")
     ap.add_argument("--write-blob", metavar="RUTA",
                     help="escribe un blob.bin de prueba para esta arquitectura y sale")
     ap.add_argument("--msi", action="store_true",
@@ -6575,7 +6717,7 @@ def main():
             rc |= test_resident(proc, args.timeout, args.arch, netport, other_end)
         if args.tunnel:
             print("\n== el WireGuard de Linux entra por el tunel (D31) ==")
-            rc |= test_tunnel(proc, args.timeout, netport, args.tunnel, args.linger)
+            rc |= test_tunnel(proc, args.timeout, netport, args.tunnel, args.linger, args.arch)
         if args.persist or args.persist_check:
             titulo = ("comprobar que lo grabado sobrevivio al reinicio"
                       if args.persist_check else "grabar un programa en el disco")

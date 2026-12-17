@@ -118,8 +118,9 @@ declara el DMA, comprueba la suma y salta.
 corrige sus propias direcciones al arrancar. Deja una copia suya en un núcleo
 propio, consigue dirección (IPv4 por DHCP o fija, IPv6 anunciada por el router o
 fija) y deja entrar por un **túnel WireGuard** a quien tenga clave. A los demás no
-les contesta nada. Adentro, por ahora, sólo contesta un ping: falta llevar ahí el
-protocolo. Sin configurar, o sin de dónde sacar azar, ni arranca. Se compila una sola vez: las claves y la red se escriben después, en
+les contesta nada. **Adentro del túnel se habla el mismo protocolo que por el
+cable**: la máquina arranca sola, consigue dirección, y se la maneja por la red con
+clave. Sin configurar, o sin de dónde sacar azar, ni arranca. Se compila una sola vez: las claves y la red se escriben después, en
 un hueco fijo del archivo, sin recompilar. El mismo archivo sirve grabado en el
 disco o como `blob.bin`.
 

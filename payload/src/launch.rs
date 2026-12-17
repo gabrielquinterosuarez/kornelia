@@ -11,6 +11,7 @@
 use crate::{e1000, heap, resident, start, status};
 use payload::random::Random;
 use payload::settings::Door;
+use verbs::kernel::Channel;
 use verbs::{kernel, pcie};
 
 /// Que fue lo que no se pudo. Es lo que se ve desde afuera.
@@ -25,11 +26,16 @@ pub enum Failed {
     NoMemory = 0xBAE5,
     /// El IOMMU no dejo declarar la memoria de la placa.
     NoPermission = 0xBAE6,
+    /// El kernel no adopto el buzon.
+    NoMailbox = 0xBAE9,
     NotCopied = 0xBAE7,
     NotStarted = 0xBAE8,
 }
 
 const PAGE: u64 = 4096;
+/// Cuanto lleva cada anillo del buzon. Alcanza para el pedido mas largo que acepta el
+/// kernel, que es lo que importa: uno que no entra no se puede mandar nunca.
+const CAPACITY: u32 = 64 * 1024;
 
 /// Devuelve donde va a ir contando como le va.
 pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
@@ -50,6 +56,22 @@ pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
     let shared_bytes = (size_of::<e1000::Shared>() as u64).next_multiple_of(PAGE);
     let shared = k.claim_private(shared_bytes, PAGE).ok_or(Failed::NoMemory)?;
     k.dma_allow(card.bdf, shared.handle).ok_or(Failed::NoPermission)?;
+
+    // El buzon por el que se le van a pasar los pedidos al kernel (D28). Se arma con lo que
+    // el kernel publica, y se entrega ahora: despues la ventanilla esta cerrada.
+    let channel = k.channel().ok_or(Failed::NoMailbox)?;
+    let rings = channel.layout[Channel::RINGS] as u64;
+    let mailbox = k.claim_private(rings + 2 * CAPACITY as u64, PAGE).ok_or(Failed::NoMemory)?;
+    let mut head = [0u8; 64];
+    let mut put = |which: usize, value: u32| {
+        let at = channel.layout[which] as usize;
+        head[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0, channel.magic);
+    put(1, channel.version);
+    put(Channel::CAPACITY, CAPACITY);
+    k.write::<256>(mailbox.handle, 0, &head[..rings as usize]).ok_or(Failed::NoMailbox)?;
+    k.listen(mailbox.handle).ok_or(Failed::NoMailbox)?;
 
     // La copia: el programa, y a continuacion lo que cuenta y su lugar de trabajo.
     let image = start::image_bytes();
@@ -75,6 +97,9 @@ pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
     first.window = card.window;
     first.shared = shared.start;
     first.hz = k.hz();
+    first.mailbox = mailbox.start;
+    first.capacity = CAPACITY as u64;
+    first.channel = channel;
     // El azar, estirado a una semilla. Lo del instalador se mezcla y no cuenta: es lo
     // mismo en todos los arranques.
     let mut random = Random::new(door.seed);
