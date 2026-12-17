@@ -86,13 +86,40 @@ pub unsafe fn pop() -> Option<u8> {
     Some(b)
 }
 
-/// Cuantos bytes se perdieron por falta de lugar.
+/// Anota que el **aparato** perdio un byte, antes de que llegara aca.
+///
+/// Su cola es de dieciseis. Si el nucleo tarda en atenderla, los que siguen se
+/// pierden sin haber pasado por este anillo: el contador decia cero mientras
+/// faltaban bytes.
+pub fn missed() {
+    unsafe { DROPPED += 1 };
+}
+
+/// Cuantos bytes se perdieron por falta de lugar, aca o en el aparato.
 pub fn dropped() -> u64 {
     unsafe { DROPPED }
 }
 
 /// Cuantos bytes aguanta el anillo. Se publica para que el agente sepa contra
 /// que esta escribiendo en vez de descubrirlo perdiendo un pedido (P4).
+///
+/// Uno menos que el arreglo: lleno y vacio se distinguen dejando siempre un
+/// lugar sin usar.
 pub fn capacity() -> usize {
-    SIZE
+    SIZE - 1
+}
+
+/// Pedidos que quedaron por la mitad y se descartaron.
+///
+/// Pasa cuando el que hablaba se fue en el medio. Se cuentan por lo mismo que los
+/// bytes perdidos: sin el numero, un pedido que desaparece es un misterio.
+static mut ABANDONED: u64 = 0;
+
+/// Anota uno. Lo llama el bucle, que es uno solo.
+pub fn abandon() {
+    unsafe { ABANDONED += 1 };
+}
+
+pub fn abandoned() -> u64 {
+    unsafe { ABANDONED }
 }

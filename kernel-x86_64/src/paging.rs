@@ -35,14 +35,20 @@ const MAX_PDPT: usize = 8;
 
 /// Cuantos pedazos de 1 GiB se pueden partir en bloques de 2 MiB.
 ///
-/// Se parten los que tienen kernel o memoria libre adentro, que en la practica
-/// son uno o dos: la RAM utilizable de una maquina chica entra ahi.
-const MAX_PD: usize = 4;
+/// Se parten los que tienen memoria libre adentro, que son **todos los que tienen
+/// RAM**. Con cuatro, una maquina de 8 GiB no podia poner sus tablas. Lo que no
+/// entre queda en bloques de 1 GiB: se puede usar igual, pero no sale de ahi
+/// memoria alcanzable sin privilegio, y si se la pide se contesta que no.
+const MAX_PD: usize = 64;
 
 #[repr(C, align(4096))]
 struct Table([u64; ENTRIES]);
 
 static mut PML4: Table = Table([0; ENTRIES]);
+/// Un nivel mas arriba, para la maquina que el firmware dejo con cinco. No se
+/// puede volver a cuatro sin salir del modo de 64 bits, asi que se le pone la
+/// tabla que espera, con una sola entrada.
+static mut PML5: Table = Table([0; ENTRIES]);
 static mut PDPT: [Table; MAX_PDPT] = [const { Table([0; ENTRIES]) }; MAX_PDPT];
 static mut PD: [Table; MAX_PD] = [const { Table([0; ENTRIES]) }; MAX_PD];
 
@@ -138,9 +144,9 @@ pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
         }
         let cache = if device { PCD | PWT } else { 0 };
 
-        if !paging::needs_split(m, gib) {
-            // Nada que distinguir adentro: un solo bloque de 1 GiB. Sin el bit
-            // de usuario, o sea que es del kernel — de ahi no salen reclamos.
+        if !paging::needs_split(m, gib) || split_count >= MAX_PD {
+            // Nada que distinguir adentro, o no queda con que: un solo bloque de
+            // 1 GiB. Sin el bit de usuario, o sea que es del kernel.
             pdpt[which].0[which_entry] =
                 (gib * paging::GIB) | PRESENT | WRITABLE | HUGE | cache;
             continue;
@@ -148,14 +154,17 @@ pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
 
         // Con kernel o con memoria libre adentro: se parte en bloques de 2 MiB
         // para poder marcar cuales alcanza el agente y cuales no.
-        if split_count >= MAX_PD {
-            return Err("more chunks contain kernel than can be split");
-        }
         let table = &mut pd[split_count];
         for i in 0..ENTRIES {
             let base = gib * paging::GIB + i as u64 * paging::BLOCK;
             // Arrancan siendo del kernel. El permiso se prende bloque por
             // bloque cuando el agente reclama memoria pidiendolo (D27).
+            //
+            // Y si se cachea se decide **por bloque**: con la respuesta de todo el
+            // GiB, los registros que caian en un hueco al lado de la RAM quedaban
+            // cacheables.
+            let device = paging::attr_in(m, base, base + paging::BLOCK) == Attr::Device;
+            let cache = if device { PCD | PWT } else { 0 };
             table.0[i] = base | PRESENT | WRITABLE | HUGE | cache;
         }
         // La entrada que apunta a la tabla de bloques lleva el bit de usuario
@@ -180,7 +189,12 @@ pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
     // El salto. Desde la instruccion siguiente, todas las direcciones se
     // traducen con estas tablas — por eso el identity map tiene que incluir el
     // codigo que esta corriendo, y lo incluye: mapea todo.
-    let root = core::ptr::addr_of!(*pml4) as u64;
+    let mut root = core::ptr::addr_of!(*pml4) as u64;
+    if levels_bit() != 0 {
+        let pml5 = &mut *core::ptr::addr_of_mut!(PML5);
+        pml5.0[0] = root | PRESENT | WRITABLE | USER;
+        root = core::ptr::addr_of!(*pml5) as u64;
+    }
     core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
 
     // Se relee para confirmar que el cambio ocurrio. Sin esto, un `install`
@@ -201,8 +215,66 @@ pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
     // hubiera una pagina ya marcada, el kernel dejaria de poder ejecutar la
     // suya en el mismo instante.
     let smep = enable_smep();
+    ROOT = root;
 
     Ok(Mapping { gib: total, device_gib, root: root, isolation: smep })
+}
+
+/// La raiz que quedo puesta, o cero si el kernel no pudo poner las suyas.
+static mut ROOT: u64 = 0;
+
+pub fn root() -> u64 {
+    unsafe { ROOT }
+}
+
+/// El bit de CR4 que dice que las tablas tienen cinco niveles, si esta puesto.
+pub fn levels_bit() -> u64 {
+    let cr4: u64;
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack)) };
+    cr4 & (1 << 12)
+}
+
+/// Deja a un nucleo recien arrancado con la misma maquina que ve el de arranque.
+///
+/// Un nucleo viene de su reset con casi todo apagado, y el de arranque no lo
+/// nota porque a el se lo prendio el firmware. Aca faltaba SSE: la primera
+/// instruccion de coma flotante de un agente era invalida en un nucleo reclamado
+/// y andaba en el otro. Es el mismo bug que en ARM costo encontrar con
+/// `CPACR_EL1`.
+///
+/// # Safety
+///
+/// Una vez por nucleo, con `install` ya hecho en el de arranque.
+pub unsafe fn join() {
+    let root = ROOT;
+    core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+
+    let mut cr0: u64;
+    core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+    // Que las de coma flotante se ejecuten de verdad (bit 2 en cero, bit 1 en
+    // uno), y que la escritura respete los permisos tambien para el kernel.
+    // Y con cache: del reset sale apagada (bits 29 y 30).
+    cr0 = (cr0 & !(1 << 2 | 1 << 29 | 1 << 30)) | 1 << 1 | 1 << 16;
+    core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
+
+    let mut cr4: u64;
+    core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    // Que el sistema sabe de SSE y de sus excepciones.
+    cr4 |= 1 << 9 | 1 << 10;
+    core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack));
+
+    enable_smep();
+}
+
+/// Olvida todas las traducciones de **este** nucleo.
+///
+/// # Safety
+///
+/// Ninguna: se vuelve a cargar la raiz que ya estaba.
+pub unsafe fn forget_translations() {
+    let root: u64;
+    core::arch::asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags));
+    core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
 }
 
 /// Prende SMEP si el CPU lo tiene.
@@ -267,7 +339,6 @@ const USER: u64 = 1 << 2;
 ///
 /// El rango tiene que estar alineado a `BLOCK` y caer en pedazos ya partidos.
 pub unsafe fn set_user_access(
-    m: &Machine,
     start: u64,
     bytes: u64,
     user: bool,
@@ -279,18 +350,21 @@ pub unsafe fn set_user_access(
     let pdpt = &mut *core::ptr::addr_of_mut!(PDPT);
     let pd = &mut *core::ptr::addr_of_mut!(PD);
 
+    // Primero que se pueda **todo**, y despues hacerlo: un rango que cruza a un
+    // pedazo sin partir quedaba marcado hasta la mitad.
+    for gib in start / paging::GIB..(start + bytes).div_ceil(paging::GIB) {
+        let entry = pdpt[(gib / ENTRIES as u64) as usize].0[(gib % ENTRIES as u64) as usize];
+        if entry & PRESENT == 0 || entry & HUGE != 0 {
+            return Err("that chunk stayed a whole block");
+        }
+    }
+
     let mut addr = start;
     while addr < start + bytes {
         let gib = addr / paging::GIB;
-        if !paging::needs_split(m, gib) {
-            return Err("that chunk has no fine grain");
-        }
         // Encontrar la tabla de bloques que cuelga de esa entrada.
         let which = (gib / ENTRIES as u64) as usize;
         let entry = pdpt[which].0[(gib % ENTRIES as u64) as usize];
-        if entry & HUGE != 0 {
-            return Err("that chunk stayed a whole block");
-        }
         let table_addr = entry & 0x000F_FFFF_FFFF_F000;
 
         let index = ((addr % paging::GIB) / paging::BLOCK) as usize;
@@ -310,8 +384,6 @@ pub unsafe fn set_user_access(
     // Lo que el CPU se acuerde de antes ya no vale. Recargar la raiz vacia el
     // recuerdo entero: mas caro que borrar entrada por entrada, pero esto pasa
     // al reclamar memoria y no en un camino caliente.
-    let root: u64;
-    core::arch::asm!("mov {}, cr3", out(reg) root, options(nomem, nostack));
-    core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack));
+    forget_translations();
     Ok(())
 }

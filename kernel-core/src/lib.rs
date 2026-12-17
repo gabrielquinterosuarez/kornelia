@@ -91,7 +91,7 @@ pub fn main<P: Platform>(p: &mut P) -> ! {
     // el que `dma.allow` significa algo.
     // SAFETY: el firmware ya soltó la máquina, así que su DMA no nos importa.
     let iommu = unsafe { p.enable_iommu(&hw) };
-    report_iommu(p, iommu);
+    report_iommu(p, iommu, &hw);
 
     // El timbre del cable, para que el núcleo pueda dormir en vez de girar.
     // SAFETY: las tablas de páginas y la captura de excepciones ya están.
@@ -151,12 +151,28 @@ fn move_to_reported_serial<P: Platform>(p: &mut P, m: &Machine, hw: &acpi::Hardw
     if p.uart_address().is_none() {
         return;
     }
+    if !sp.pl011 {
+        // No es de los que se saben manejar. Hablarle como si lo fuera es
+        // quedarse sin cable, y puede ser no arrancar.
+        let mut u = Umbilical::new(p);
+        u.line("  serial: the console the machine reports is not one this kernel drives");
+        return;
+    }
     if p.uart_address() == Some(sp.address) {
         // Ya estamos ahí. Igual se marca como venida de la máquina: la
         // dirección **es** la que ella informó, y que además coincida con la
         // horneada es una casualidad de esta placa, no un mérito del kernel.
         // SAFETY: es la dirección que ya se está usando.
         unsafe { p.use_serial_at(sp.address) };
+        return;
+    }
+
+    // Y tiene que ser un aparato. Si ahí hay memoria, la dirección está mal
+    // traducida: "mudarse" sería escribir en la RAM de alguien.
+    let on_top_of = m.region_containing(sp.address).map(|r| r.kind);
+    if matches!(on_top_of, Some(memory::Kind::Free | memory::Kind::Kernel)) {
+        let mut u = Umbilical::new(p);
+        let _ = write!(u, "  serial: {:#x} is memory, not a serial port\r\n", sp.address);
         return;
     }
 
@@ -182,25 +198,11 @@ fn move_to_reported_serial<P: Platform>(p: &mut P, m: &Machine, hw: &acpi::Hardw
     }
 }
 
-/// Cuánto dura la ventana de rescate del blob, en vueltas de espera.
+/// Cuánto dura la ventana de rescate del blob **si la máquina no dice a qué ritmo
+/// sube su contador**, en vueltas de espera.
 ///
-/// **No hay reloj todavía**, así que no se puede decir "dos segundos": se cuenta
-/// en iteraciones, como la espera de `core.claim`. Queda anotado que la ventana
-/// no se puede expresar en tiempo, que es lo que un humano necesita para saber
-/// si va a llegar a apretar una tecla.
-///
-/// Es lo único que queda cuando la máquina **no dice** a qué ritmo sube su
-/// contador: ahí la ventana dura lo que duren, y eso se avisa.
+/// Dura lo que duren, y eso se avisa: es lo único que se puede prometer sin reloj.
 const RESCUE_ROUNDS: u64 = 3_000_000;
-
-/// El tope de vueltas cuando **sí** hay reloj, como red por si el reloj no
-/// avanza.
-///
-/// Tiene que estar **muy** por encima de lo que tarda `RESCUE_MS`, o la red se
-/// dispara antes que lo que protege y la ventana dura menos de lo prometido. Ya
-/// pasó: con el mismo tope que el caso sin reloj, el kernel avisaba dos segundos
-/// y cortaba a los mil doscientos milisegundos.
-const RESCUE_ROUNDS_WITH_CLOCK: u64 = 200_000_000;
 
 /// Cuánto dura la ventana de rescate cuando hay reloj.
 ///
@@ -286,16 +288,17 @@ fn run_blob<P: Platform>(p: &mut P, m: &Machine, hw: &acpi::Hardware, with_doorb
     // Si el byte llegó **antes** de que el timbre estuviera puesto, en cambio,
     // sigue en la cola del UART. Los dos casos son reales, así que se miran los
     // dos.
-    let rounds = if clock.is_some() { RESCUE_ROUNDS_WITH_CLOCK } else { RESCUE_ROUNDS };
-    for round in 0..rounds {
+    // Con reloj manda el tiempo. Las vueltas quedan de red para un reloj que **no
+    // avanza**, y se mira eso y no un número grande: el que había, elegido para que
+    // no estorbara, en una máquina rápida cortaba la ventana a los 600 ms.
+    let began = p.ticks();
+    for round in 0u64.. {
         if round % RESCUE_POLL == 0 {
-            // Con reloj, lo que termina la ventana es el tiempo y no las
-            // vueltas: el tope de vueltas queda como red para que un reloj que
-            // no avanza no deje el arranque colgado para siempre.
-            if let Some(until) = deadline {
-                if p.ticks() >= until {
-                    break;
-                }
+            match deadline {
+                Some(until) if p.ticks() >= until => break,
+                Some(_) if round > RESCUE_ROUNDS && p.ticks() == began => break,
+                None if round > RESCUE_ROUNDS => break,
+                _ => {}
             }
             // SAFETY: acá no corre nada más que pueda estar en el anillo.
             let from_ring = if with_doorbell { unsafe { serial::pop() } } else { None };
@@ -333,6 +336,7 @@ fn run_blob<P: Platform>(p: &mut P, m: &Machine, hw: &acpi::Hardware, with_doorb
         u.line("blob: could not mark its memory as the agent's");
         return;
     }
+    claims::mark_user(spot.handle);
     // SAFETY: destino recien reclamado y del tamano suficiente; origen, el
     // estatico donde el firmware dejo el blob.
     unsafe {
@@ -379,9 +383,14 @@ fn run_blob<P: Platform>(p: &mut P, m: &Machine, hw: &acpi::Hardware, with_doorb
     protocol::close_blob_gate();
     // SAFETY: nadie más va a entrar por esa puerta hasta el próximo `exec`.
     unsafe { p.set_service_gate(0) };
-    claims::release(spot.handle);
+    // Por el mismo camino que `release`, con todo lo que eso revoca: el blob pudo
+    // haber entregado esta memoria como buzon o habersela permitido a un aparato.
+    let returned = protocol::give_back(p, hw, spot.handle);
 
     let mut u = Umbilical::new(p);
+    if let Err(reason) = returned {
+        u.kv("blob: its memory could not be given back", reason);
+    }
     if outcome.faulted {
         // Un blob que falla no detiene el arranque: se cuenta y se sigue hasta
         // el protocolo, que es de donde va a salir el reemplazo.
@@ -423,12 +432,32 @@ fn report_deadline<P: Platform>(p: &mut P, r: Result<(), &'static str>) {
 /// puede prometer, así que se dice en vez de callarlo — sin IOMMU, un DMA mal
 /// apuntado sigue siendo corrupción silenciosa y `dma.allow` no tiene con qué
 /// hacerse cumplir (P4).
-fn report_iommu<P: Platform>(p: &mut P, r: Result<&'static str, &'static str>) {
+fn report_iommu<P: Platform>(
+    p: &mut P,
+    r: Result<&'static str, &'static str>,
+    hw: &acpi::Hardware,
+) {
+    use core::fmt::Write;
     let mut u = Umbilical::new(p);
     match r {
         Ok(kind) => {
             u.kv("iommu", kind);
-            u.line("  on. with nothing declared, no device reaches memory");
+            let (units, kept) =
+                hw.iommu.map_or((0, 0), |i| (i.units.len(), i.reserved.len()));
+            // La promesa vale si se cumple para todos. De los de ARM se programa
+            // uno solo, y con varios los aparatos de los otros van sueltos: decir lo
+            // contrario era lo peor que se podía decir (P4).
+            if kind == "smmuv3" && units > 1 {
+                let _ = write!(
+                    u,
+                    "  on, but only 1 of {units}: devices behind the others reach all memory\r\n"
+                );
+            } else {
+                u.line("  on. with nothing declared, no device reaches memory");
+            }
+            if kept > 0 {
+                let _ = write!(u, "  except {kept} range(s) the firmware says it must keep\r\n");
+            }
         }
         Err(reason) => {
             u.kv("iommu", "no");
@@ -508,9 +537,10 @@ fn greet<P: Platform>(p: &mut P, m: &Machine) {
 
 /// Cuenta cómo salió el mapeo (D12).
 ///
-/// Que falle no es fatal hoy: se sigue con las tablas del firmware y el kernel
-/// anda. Pero `mem.claim` no se puede habilitar así, porque esas tablas viven
-/// en memoria que el mapa informa como libre — y por eso se dice fuerte.
+/// Que falle no es fatal: se sigue con las tablas del firmware y el kernel anda.
+/// Pero `mem.claim` **queda deshabilitado**, porque esas tablas viven en memoria
+/// que el mapa informa como libre y podría entregarlas. Antes esto se decía y no
+/// se hacía.
 fn report_tables<P: Platform>(
     p: &mut P,
     r: Result<paging::Mapping, &'static str>,
@@ -542,6 +572,9 @@ fn report_tables<P: Platform>(
             // reclamable, `mem.claim` podría entregársela al agente y la
             // traducción se rompería en cualquier parte.
             if maq.is_ours(t.root, 4096) {
+                if maq.is_ours(stack::base(), stack::size()) {
+                    claims::own_page_tables();
+                }
                 let _ = write!(u, "  root at {:#x}, in kernel memory\r\n", t.root);
             } else {
                 let _ = write!(u, "  root at {:#x} OUTSIDE KERNEL MEMORY\r\n", t.root);
@@ -576,8 +609,8 @@ fn check_stack<P: Platform>(u: &mut Umbilical<'_, P>, m: &Machine) {
     } else if m.is_ours(base, stack::size()) {
         let _ = write!(u, "stack: {base:#x}, in kernel memory\r\n");
     } else {
-        // No es fatal todavía porque nadie puede reclamar memoria: `mem.claim`
-        // no existe. Cuando exista, esto sí lo es.
+        // `mem.claim` podría entregarla, así que queda deshabilitado: lo hace
+        // `report_tables`, que mira lo mismo.
         let _ = write!(u, "stack: {base:#x} OUTSIDE KERNEL MEMORY\r\n");
         u.line("  mem.claim could hand out this memory. Do NOT enable it like this.");
     }

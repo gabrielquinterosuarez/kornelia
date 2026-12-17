@@ -6,21 +6,18 @@
 //!
 //! El firmware UEFI ya lo dejó configurado, así que no hace falta init.
 //!
-//! # La dirección se hereda, pero no se queda
+//! # La dirección la dice la máquina, o no hay
 //!
-//! Hay una horneada porque el kernel tiene que poder hablar **antes** de leer
-//! ninguna tabla: si el arranque se cuelga leyendo ACPI, lo único que queda
-//! para contarlo es el cable. Pero es el punto de partida, no la respuesta —
-//! apenas la tabla SPCR dice dónde tiene la máquina su consola, el kernel se
-//! muda ahí. Con lo cual la dirección horneada deja de ser algo que el kernel
-//! **cree** y pasa a ser algo con lo que arranca (P4).
+//! Antes había una horneada —la de la máquina de prueba— para poder hablar antes
+//! de leer ninguna tabla. Pero en otra placa ahí hay otra cosa, o nada, y la
+//! primera letra del arranque ya la escribía: el kernel moría sin haber dicho ni
+//! eso. La tabla se lee antes del primer byte, y si la máquina no dice dónde está
+//! su puerto, este cable no existe y queda la pantalla (P4).
 
-/// Con qué dirección se arranca: la de la máquina `virt` de QEMU.
-const BUILT_IN: u64 = 0x0900_0000;
+/// Dónde están sus registros. Cero: no hay.
+static mut BASE: u64 = 0;
 
-static mut BASE: u64 = BUILT_IN;
-
-/// Si la dirección en uso es la que informó la máquina, o todavía la horneada.
+/// Si la dirección en uso es la que informó la máquina.
 static mut FROM_MACHINE: bool = false;
 
 /// Dónde están los registros del UART ahora mismo.
@@ -61,6 +58,11 @@ const UARTFR: usize = 0x18; // banderas
 const UARTIMSC: usize = 0x38; // que interrupciones estan permitidas
 const UARTICR: usize = 0x44; // limpiar interrupciones
 
+const DR_OVERRUN: u32 = 1 << 11; // se perdieron bytes antes de este
+/// Cuánto se espera a que haya lugar para un byte. Un puerto que el firmware dejó
+/// apagado no vacía nunca su cola, y esperarlo para siempre es no arrancar.
+const SPINS: u32 = 10_000_000;
+
 const IMSC_RXIM: u32 = 1 << 4; // llego un byte
 const IMSC_RTIM: u32 = 1 << 6; // llego algo y dejo de llegar (cola a medias)
 
@@ -68,8 +70,16 @@ const FR_RXFE: u32 = 1 << 4; // cola de recepción vacía
 const FR_TXFF: u32 = 1 << 5; // cola de transmisión llena
 
 pub fn write_byte(b: u8) {
+    if base() == 0 {
+        return;
+    }
     unsafe {
+        let mut spins = 0;
         while core::ptr::read_volatile(reg(UARTFR) as *const u32) & FR_TXFF != 0 {
+            spins += 1;
+            if spins > SPINS {
+                return;
+            }
             core::hint::spin_loop();
         }
         core::ptr::write_volatile(reg(UARTDR) as *mut u32, b as u32);
@@ -93,15 +103,21 @@ pub fn clear_rx_interrupt() {
 
 /// Levanta un byte si hay alguno esperando. No bloquea.
 ///
-/// El registro de datos es de 32 bits, pero solo los 8 de abajo son el byte:
-/// los de arriba son banderas de error de la línea (paridad, framing, overrun)
-/// que todavía no se miran.
+/// El registro de datos es de 32 bits, pero solo los 8 de abajo son el byte. De
+/// los de arriba, que son errores de la línea, se mira el que dice que se
+/// perdieron bytes: un pedido incompleto sin ese número es un misterio.
 pub fn read_byte() -> Option<u8> {
+    if base() == 0 {
+        return None;
+    }
     unsafe {
         if core::ptr::read_volatile(reg(UARTFR) as *const u32) & FR_RXFE != 0 {
-            None
-        } else {
-            Some(core::ptr::read_volatile(reg(UARTDR) as *const u32) as u8)
+            return None;
         }
+        let d = core::ptr::read_volatile(reg(UARTDR) as *const u32);
+        if d & DR_OVERRUN != 0 {
+            kernel_core::serial::missed();
+        }
+        Some(d as u8)
     }
 }

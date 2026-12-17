@@ -122,7 +122,12 @@ pub unsafe fn read_device_tree(addr: u64) -> Option<DeviceTree> {
 pub unsafe fn describe(t: &crate::machine::Tables) -> crate::acpi::Hardware {
     if let Some(addr) = t.acpi {
         if let Some(rsdp) = read_acpi(addr) {
-            return crate::acpi::read(&rsdp);
+            let hw = crate::acpi::read(&rsdp);
+            // Una raiz que esta bien y apunta a tablas rotas no dice nada. Si hay
+            // otro dialecto, se le pregunta a ese.
+            if !hw.signatures.is_empty() || t.device_tree.is_none() {
+                return hw;
+            }
         }
     }
     if let Some(blob) = t.device_tree {

@@ -103,6 +103,10 @@ pub struct Serial {
     pub address: u64,
     /// El numero de interrupcion, o cero si la tabla no lo informa.
     pub gsi: u32,
+    /// Si es de los que el kernel sabe manejar por memoria: un PL011, o el
+    /// subconjunto que ARM define para servidores. Hablarle a otro aparato como si
+    /// fuera uno es quedarse sin cordon.
+    pub pl011: bool,
 }
 
 /// Donde se configura PCIe.
@@ -112,6 +116,7 @@ pub struct Serial {
 /// dispositivo del bus, incluidos sus BARs.
 #[derive(Clone, Copy)]
 pub struct Pcie {
+    /// Donde esta el bus `bus_start`. Cada uno ocupa un MiB.
     pub base: u64,
     pub segment: u16,
     pub bus_start: u8,
@@ -138,6 +143,92 @@ pub struct Iommu {
     /// Cuantos bits de direccion maneja. En VT-d lo dice la DMAR; en SMMUv3
     /// hay que leerlo de los registros, asi que aca es cero.
     pub address_width: u8,
+    /// Los registros de **todas** las unidades, `base` incluida.
+    ///
+    /// Una maquina puede traer varias, cada una a cargo de algunos aparatos. En
+    /// una PC la primera suele ser la de la placa grafica: encender solo esa y
+    /// decir que ningun aparato llega a la memoria era falso para todos los demas.
+    pub units: &'static [u64],
+    /// Memoria que el firmware dice que no se le puede cortar a un aparato.
+    pub reserved: &'static [Reserved],
+}
+
+/// Un pedazo de memoria que un aparato ya esta usando porque lo dejo asi el
+/// firmware: el que dibuja la pantalla, o un teclado que se hace pasar por otro.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Reserved {
+    /// Bus, dispositivo y funcion.
+    pub device: u16,
+    pub start: u64,
+    pub bytes: u64,
+}
+
+/// Cuantas unidades de IOMMU se anotan, y cuantos pedazos reservados.
+pub const MAX_IOMMUS: usize = 16;
+const MAX_RESERVED: usize = 32;
+static mut UNITS: [u64; MAX_IOMMUS] = [0; MAX_IOMMUS];
+static mut RESERVED: [Reserved; MAX_RESERVED] =
+    [Reserved { device: 0, start: 0, bytes: 0 }; MAX_RESERVED];
+
+impl Iommu {
+    /// Anota las unidades encontradas. `None` si no habia ninguna.
+    ///
+    /// # Safety
+    ///
+    /// Pisa lo que devolvio la vez anterior.
+    pub unsafe fn from_units(
+        kind: &'static str,
+        address_width: u8,
+        found: impl Iterator<Item = u64>,
+    ) -> Option<Self> {
+        let units = &mut *core::ptr::addr_of_mut!(UNITS);
+        let mut n = 0;
+        for base in found {
+            if n < MAX_IOMMUS {
+                units[n] = base;
+                n += 1;
+            } else {
+                note_dropped(Kind::Iommu);
+            }
+        }
+        (n > 0).then(|| Self {
+            kind,
+            base: units[0],
+            address_width,
+            units: core::slice::from_raw_parts(core::ptr::addr_of!(UNITS) as *const u64, n),
+            reserved: &[],
+        })
+    }
+}
+
+/// De que clase es algo que la maquina informo y no entro en los arreglos.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Cpu,
+    IoApic,
+    PcieSegment,
+    Iommu,
+}
+
+/// Cuanto quedo afuera de cada cosa, en el orden de `DROPPED_NAMES`.
+///
+/// Los arreglos del kernel tienen un tope y las maquinas no. Recortar sin decirlo
+/// era informar una maquina mas chica que la que hay (P4).
+static mut DROPPED: [u32; 4] = [0; 4];
+pub const DROPPED_NAMES: [&str; 4] = ["cpus", "ioapics", "pcie_segments", "iommus"];
+
+/// Anota que algo no entro.
+pub fn note_dropped(what: Kind) {
+    unsafe { (*core::ptr::addr_of_mut!(DROPPED))[what as usize] += 1 };
+}
+
+pub fn dropped() -> [u32; 4] {
+    unsafe { DROPPED }
+}
+
+pub fn forget_dropped() {
+    unsafe { DROPPED = [0; 4] };
 }
 
 /// Por donde un aparato dispara una interrupcion **escribiendo en memoria**.
@@ -325,6 +416,7 @@ pub unsafe fn read(rsdp: &Rsdp) -> Hardware {
     let how_many = (length - HEADER) / width;
 
     let mut hw = Hardware::blank();
+    forget_dropped();
     let mut n_cpus = 0usize;
     let mut n_signatures = 0usize;
     let mut n_over = 0usize;
@@ -392,6 +484,9 @@ unsafe fn read_madt(
     let apic_local = u32_at(table, 36) as u64;
 
     let cpus = &mut *core::ptr::addr_of_mut!(CPUS);
+    // La interfaz de nucleo del GIC viene con los nucleos, y el GIC en otra
+    // entrada. **En que orden, no lo dice nadie**: se junta al final.
+    let mut cpu_interface = 0u64;
     let mut off = HEADER + 8;
 
     while off + 2 <= length {
@@ -404,16 +499,16 @@ unsafe fn read_madt(
 
         match kind {
             // 0: APIC local de x86. El nucleo esta si el bit 0 de las banderas
-            // esta prendido, o si es "capaz de estar en linea" (bit 1).
+            // esta prendido. El bit 1 —"se puede poner en linea"— es otra cosa:
+            // un lugar donde se podria enchufar uno que hoy no hay.
             0 => {
-                if *n_cpus < MAX_CPUS && len >= 8 {
+                if len >= 8 {
                     let flags = u32_at(table, off + 4);
-                    cpus[*n_cpus] = Cpu {
+                    add_cpu(cpus, n_cpus, Cpu {
                         uid: u8_at(table, off + 2) as u32,
                         id: u8_at(table, off + 3) as u64,
-                        enabled: flags & 0b11 != 0,
-                    };
-                    *n_cpus += 1;
+                        enabled: flags & 0b1 != 0,
+                    });
                 }
                 if hw.interrupts.is_none() {
                     hw.interrupts = Some(Interrupts {
@@ -427,7 +522,9 @@ unsafe fn read_madt(
 
             // 1: el controlador que recibe las interrupciones de los aparatos.
             1 => {
-                if hw.ioapic.is_none() && len >= 12 {
+                if hw.ioapic.is_some() {
+                    note_dropped(Kind::IoApic);
+                } else if len >= 12 {
                     hw.ioapic = Some(IoApic {
                         address: u32_at(table, off + 4) as u64,
                         gsi_base: u32_at(table, off + 8),
@@ -448,35 +545,40 @@ unsafe fn read_madt(
 
             // 9: x2APIC, la version de x86 para maquinas con muchos nucleos.
             9 => {
-                if *n_cpus < MAX_CPUS && len >= 16 {
+                if len >= 16 {
                     let flags = u32_at(table, off + 8);
-                    cpus[*n_cpus] = Cpu {
+                    add_cpu(cpus, n_cpus, Cpu {
                         id: u32_at(table, off + 4) as u64,
                         uid: u32_at(table, off + 12),
-                        enabled: flags & 0b11 != 0,
-                    };
-                    *n_cpus += 1;
+                        enabled: flags & 0b1 != 0,
+                    });
+                }
+                // Una maquina que solo trae entradas de estas tambien tiene APIC.
+                if hw.interrupts.is_none() {
+                    hw.interrupts = Some(Interrupts {
+                        kind: "apic",
+                        address: apic_local,
+                        version: 0,
+                        cpu_interface: 0,
+                    });
                 }
             }
 
             // 11: GICC, el nucleo del lado ARM. El identificador que sirve para
             // arrancarlo es el MPIDR, no el numero de interfaz.
             11 => {
-                if *n_cpus < MAX_CPUS && len >= 76 {
+                if len >= 76 {
                     let flags = u32_at(table, off + 12);
-                    cpus[*n_cpus] = Cpu {
+                    add_cpu(cpus, n_cpus, Cpu {
                         id: u64_at(table, off + 68),
                         uid: u32_at(table, off + 8),
                         enabled: flags & 0b1 != 0,
-                    };
-                    *n_cpus += 1;
+                    });
                 }
                 // La parte del GIC que mira cada nucleo viene en la misma
                 // entrada, y es la misma para todos.
-                if let Some(i) = &mut hw.interrupts {
-                    if i.cpu_interface == 0 && len >= 40 {
-                        i.cpu_interface = u64_at(table, off + 32);
-                    }
+                if cpu_interface == 0 && len >= 40 {
+                    cpu_interface = u64_at(table, off + 32);
                 }
             }
 
@@ -487,8 +589,8 @@ unsafe fn read_madt(
                 if hw.msi.is_none() && len >= 24 {
                     let flags = u32_at(table, off + 16);
                     // El bit 0 dice si la tabla trae el rango de numeros; si no,
-                    // hay que leerlo de los registros del propio frame. Se toma
-                    // el que la tabla informa solo cuando dice tenerlo (P4).
+                    // hay que leerlo de los registros del propio frame, y eso lo
+                    // hace quien lo va a programar: aca queda en cero.
                     // Los dos son de 16 bits, y el conteo va **antes** que la
                     // base. Leerlos como de 32 daba un rango imposible: la
                     // direccion del frame estaba bien y los numeros eran basura,
@@ -509,12 +611,11 @@ unsafe fn read_madt(
             // 12: GICD, el distribuidor. Es el equivalente ARM del APIC.
             12 => {
                 if len >= 24 {
-                    let cpu = hw.interrupts.map(|i| i.cpu_interface).unwrap_or(0);
                     hw.interrupts = Some(Interrupts {
                         kind: "gic",
                         address: u64_at(table, off + 8),
                         version: u8_at(table, off + 20) as u32,
-                        cpu_interface: cpu,
+                        cpu_interface: 0,
                     });
                 }
             }
@@ -522,6 +623,19 @@ unsafe fn read_madt(
             _ => {}
         }
         off += len;
+    }
+
+    if let Some(i) = hw.interrupts.as_mut().filter(|i| i.kind == "gic") {
+        i.cpu_interface = cpu_interface;
+    }
+}
+
+fn add_cpu(cpus: &mut [Cpu; MAX_CPUS], n: &mut usize, c: Cpu) {
+    if *n < MAX_CPUS {
+        cpus[*n] = c;
+        *n += 1;
+    } else {
+        note_dropped(Kind::Cpu);
     }
 }
 
@@ -583,7 +697,22 @@ unsafe fn read_spcr(table: u64, length: usize) -> Option<Serial> {
     if length < 58 {
         return None;
     }
-    Some(Serial { address: u64_at(table, 44), gsi: u32_at(table, 54) })
+    let address = u64_at(table, 44);
+    if address == 0 {
+        // Cero es la forma en que la tabla dice que la consola esta apagada, no
+        // una direccion.
+        return None;
+    }
+    // De que espacio es: cero es memoria, uno son puertos de E/S. Y que aparato
+    // hay ahi: 3 es un PL011, y 0x0d y 0x0e el que ARM define para servidores,
+    // que se maneja igual.
+    let in_memory = u8_at(table, 40) == 0;
+    let kind = u8_at(table, 36);
+    Some(Serial {
+        address,
+        gsi: u32_at(table, 54),
+        pl011: in_memory && matches!(kind, 3 | 0x0d | 0x0e),
+    })
 }
 
 /// La MCFG: donde esta el espacio de configuracion de PCIe.
@@ -605,22 +734,69 @@ unsafe fn read_dmar(table: u64, length: usize) -> Option<Iommu> {
     // El ancho lo informa como "bits menos uno", asi que se le suma.
     let address_width = u8_at(table, HEADER).wrapping_add(1);
 
+    // Tipo 0: DRHD. Los registros arrancan 8 bytes adentro.
+    let units = structures(table, length)
+        .filter(|(_, kind, size)| *kind == 0 && *size >= 16)
+        .map(|(off, _, _)| u64_at(table, off + 8));
+    let mut found = Iommu::from_units("vt-d", address_width, units)?;
+
+    // Tipo 1: RMRR. Un rango, y la lista de aparatos que lo usan.
+    let reserved = &mut *core::ptr::addr_of_mut!(RESERVED);
+    let mut n = 0;
+    for (off, kind, size) in structures(table, length) {
+        if kind != 1 || size < 24 {
+            continue;
+        }
+        let (start, last) = (u64_at(table, off + 8), u64_at(table, off + 16));
+        if last < start {
+            continue;
+        }
+        let mut at = off + 24;
+        while at + 8 <= off + size {
+            let (scope, len) = (u8_at(table, at), u8_at(table, at + 1) as usize);
+            if len < 8 || at + len > off + size {
+                break;
+            }
+            // Tipo 1: un aparato suelto, nombrado por el camino desde su bus. Con
+            // un solo paso el camino **es** el numero; con mas hay que recorrer
+            // puentes, y por ahora no se hace.
+            if scope == 1 && len == 8 && n < MAX_RESERVED {
+                let (bus, dev, fun) =
+                    (u8_at(table, at + 5), u8_at(table, at + 6), u8_at(table, at + 7));
+                reserved[n] = Reserved {
+                    device: (bus as u16) << 8 | ((dev & 31) as u16) << 3 | (fun & 7) as u16,
+                    start: start & !0xFFF,
+                    bytes: (last | 0xFFF) + 1 - (start & !0xFFF),
+                };
+                n += 1;
+            }
+            at += len;
+        }
+    }
+    found.reserved =
+        core::slice::from_raw_parts(core::ptr::addr_of!(RESERVED) as *const Reserved, n);
+    Some(found)
+}
+
+/// Las estructuras de la DMAR: donde empieza cada una, de que tipo es, y cuanto
+/// mide.
+unsafe fn structures(table: u64, length: usize) -> impl Iterator<Item = (usize, u16, usize)> {
     let mut off = HEADER + 12;
-    while off + 4 <= length {
+    core::iter::from_fn(move || {
+        if off + 4 > length {
+            return None;
+        }
         let kind = u16_at(table, off);
         let size = u16_at(table, off + 2) as usize;
         // Un largo de cero no avanza: seria un bucle infinito leyendo una
         // tabla que la maquina armo mal.
         if size < 4 || off + size > length {
-            break;
+            return None;
         }
-        // Tipo 0: DRHD. Los registros arrancan 8 bytes adentro.
-        if kind == 0 && size >= 16 {
-            return Some(Iommu { kind: "vt-d", base: u64_at(table, off + 8), address_width });
-        }
+        let here = off;
         off += size;
-    }
-    None
+        Some((here, kind, size))
+    })
 }
 
 /// La IORT: donde esta el IOMMU de ARM (SMMU).
@@ -637,24 +813,29 @@ unsafe fn read_iort(table: u64, length: usize) -> Option<Iommu> {
     }
     let count = u32_at(table, HEADER) as usize;
     let mut off = u32_at(table, HEADER + 4) as usize;
+    let mut left = count;
 
-    for _ in 0..count.min(64) {
-        if off + 16 > length {
-            break;
+    // Cada nodo mide al menos dieciseis bytes, asi que el largo de la tabla ya
+    // pone el tope: no hace falta otro que se quede corto.
+    let units = core::iter::from_fn(|| {
+        while left > 0 && off + 16 <= length {
+            left -= 1;
+            let here = off;
+            let kind = u8_at(table, here);
+            let size = u16_at(table, here + 1) as usize;
+            if size < 16 || here + size > length {
+                return None;
+            }
+            off += size;
+            // Tipo 4: SMMUv3. La direccion base esta a 16 bytes del arranque del
+            // nodo, despues de la parte comun.
+            if kind == 4 && size >= 24 {
+                return Some(u64_at(table, here + 16));
+            }
         }
-        let kind = u8_at(table, off);
-        let size = u16_at(table, off + 1) as usize;
-        if size < 16 || off + size > length {
-            break;
-        }
-        // Tipo 4: SMMUv3. La direccion base esta a 16 bytes del arranque del
-        // nodo, despues de la parte comun.
-        if kind == 4 && size >= 24 {
-            return Some(Iommu { kind: "smmuv3", base: u64_at(table, off + 16), address_width: 0 });
-        }
-        off += size;
-    }
-    None
+        None
+    });
+    Iommu::from_units("smmuv3", 0, units)
 }
 
 unsafe fn read_mcfg(table: u64, length: usize) -> Option<Pcie> {
@@ -664,10 +845,16 @@ unsafe fn read_mcfg(table: u64, length: usize) -> Option<Pcie> {
     if off + 16 > length {
         return None;
     }
+    for _ in 1..(length - off) / 16 {
+        note_dropped(Kind::PcieSegment);
+    }
+    let bus_start = u8_at(table, off + 10);
     Some(Pcie {
-        base: u64_at(table, off),
+        // La tabla da la direccion del bus **cero** del segmento, aunque el
+        // segmento empiece mas arriba. Aca se guarda la del primero que hay.
+        base: u64_at(table, off) + ((bus_start as u64) << 20),
         segment: u16_at(table, off + 8),
-        bus_start: u8_at(table, off + 10),
+        bus_start,
         bus_end: u8_at(table, off + 11),
     })
 }

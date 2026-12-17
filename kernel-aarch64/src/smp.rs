@@ -46,6 +46,10 @@ static mut AP_TTBR0: u64 = 0;
 static mut AP_VBAR: u64 = 0;
 #[no_mangle]
 static mut AP_STACKS: u64 = 0;
+#[no_mangle]
+static mut AP_SCTLR: u64 = 0;
+#[no_mangle]
+static mut AP_CNTKCTL: u64 = 0;
 
 /// El identificador de PSCI para "prender un nucleo", en su version de 64 bits.
 const CPU_ON: u64 = 0xC400_0003;
@@ -60,6 +64,36 @@ core::arch::global_asm!(
 ap_entry:
     mov  x19, x0                      // la ranura, a un registro que sobreviva
 
+    // Donde hay EL2, el firmware entrega los nucleos ahi, aunque el que los pide
+    // este en EL1. Se baja, por lo mismo que el de arranque.
+    mrs  x1, currentel
+    cmp  x1, #(2 << 2)
+    b.ne 2f
+    mov  x1, #(1 << 31)
+    msr  hcr_el2, x1
+    isb
+    mrs  x1, cnthctl_el2
+    orr  x1, x1, #3
+    msr  cnthctl_el2, x1
+    msr  cntvoff_el2, xzr
+    mov  x1, #0x33ff
+    msr  cptr_el2, x1
+    msr  hstr_el2, xzr
+    mrs  x1, midr_el1
+    msr  vpidr_el2, x1
+    mrs  x1, mpidr_el1
+    msr  vmpidr_el2, x1
+    // EL1 arranca con la MMU apagada y los bits que la arquitectura manda.
+    movz x1, #0x0800
+    movk x1, #0x30D0, lsl #16
+    msr  sctlr_el1, x1
+    adr  x1, 2f
+    msr  elr_el2, x1
+    mov  x1, #0x3c5
+    msr  spsr_el2, x1
+    isb
+    eret
+2:
     // Las mismas tablas que usa el nucleo de arranque.
     adrp x1, AP_MAIR
     ldr  x1, [x1, :lo12:AP_MAIR]
@@ -79,11 +113,17 @@ ap_entry:
     dsb  sy
     isb
 
-    // MMU, cache de datos y cache de instrucciones.
-    mrs  x1, sctlr_el1
-    orr  x1, x1, #1
-    orr  x1, x1, #(1 << 2)
-    orr  x1, x1, #(1 << 12)
+    adrp x1, AP_CNTKCTL
+    ldr  x1, [x1, :lo12:AP_CNTKCTL]
+    msr  cntkctl_el1, x1
+
+    // MMU, caches y todo lo demas, **tal cual lo tiene el de arranque**. Sumarle
+    // bits a lo que trajera del reset era tener dos nucleos con reglas distintas.
+    adrp x1, AP_SCTLR
+    ldr  x1, [x1, :lo12:AP_SCTLR]
+    ic   iallu
+    dsb  sy
+    isb
     msr  sctlr_el1, x1
     isb
 
@@ -147,16 +187,15 @@ extern "C" fn ap_main(slot: u64) -> ! {
     // le permite dormir sin quedarse sordo.
     let ready = unsafe { crate::irq::prepare_worker() }.is_ok();
 
-    cores::arrived(slot as usize, mpidr & 0x00FF_FFFF);
-
     if !ready {
-        // Sin despertador no puede recibir trabajo, y girar seria quemar el
-        // nucleo. Se queda quieto, que es lo que hacia antes de que hubiera
-        // forma de mandarle nada.
+        // Sin despertador no puede recibir trabajo. **No avisa que llego**: antes
+        // si, y el kernel informaba listo a un nucleo que no iba a atender nunca.
         loop {
             unsafe { core::arch::asm!("wfe", options(nomem, nostack)) }
         }
     }
+
+    cores::arrived(slot as usize, mpidr & 0x00FF_FFFF);
 
     // Y a esperar trabajo de verdad: duerme hasta que el nucleo del protocolo
     // le deje algo en el buzon y lo despierte.
@@ -173,7 +212,26 @@ pub unsafe fn prepare() {
     core::arch::asm!("mrs {}, tcr_el1", out(reg) AP_TCR, options(nomem, nostack));
     core::arch::asm!("mrs {}, ttbr0_el1", out(reg) AP_TTBR0, options(nomem, nostack));
     core::arch::asm!("mrs {}, vbar_el1", out(reg) AP_VBAR, options(nomem, nostack));
+    core::arch::asm!("mrs {}, sctlr_el1", out(reg) AP_SCTLR, options(nomem, nostack));
+    core::arch::asm!("mrs {}, cntkctl_el1", out(reg) AP_CNTKCTL, options(nomem, nostack));
     AP_STACKS = core::ptr::addr_of!(STACKS) as u64;
+
+    // Y empujarlo hasta la memoria. El nucleo nuevo lee esto —y sus primeras
+    // instrucciones— con la MMU apagada, o sea **sin pasar por la cache**: lo que
+    // quedo en la de este nucleo para el no existe. En QEMU no hay caches y
+    // andaba igual.
+    for (start, bytes) in [
+        (core::ptr::addr_of!(AP_MAIR) as u64, 8),
+        (core::ptr::addr_of!(AP_TCR) as u64, 8),
+        (core::ptr::addr_of!(AP_TTBR0) as u64, 8),
+        (core::ptr::addr_of!(AP_VBAR) as u64, 8),
+        (core::ptr::addr_of!(AP_SCTLR) as u64, 8),
+        (core::ptr::addr_of!(AP_CNTKCTL) as u64, 8),
+        (core::ptr::addr_of!(AP_STACKS) as u64, 8),
+        (ap_entry as *const () as u64, 512),
+    ] {
+        crate::smmu::publish(start, bytes);
+    }
 }
 
 /// El identificador de este nucleo.

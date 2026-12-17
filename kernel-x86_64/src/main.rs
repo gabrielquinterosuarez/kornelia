@@ -102,13 +102,24 @@ impl Platform for X86_64 {
         irq::install_agent(hw, interrupt, slot, raw)
     }
 
+    unsafe fn uninstall_irq(&mut self, _interrupt: u32, slot: usize) {
+        irq::uninstall_agent(slot);
+    }
+
     unsafe fn set_user_access(
         &mut self,
         start: u64,
         bytes: u64,
         user: bool,
     ) -> Result<(), &'static str> {
-        paging::set_user_access(&self.machine, start, bytes, user)
+        paging::set_user_access(start, bytes, user)?;
+        // Los otros nucleos se acuerdan del permiso viejo hasta que se les
+        // avisa. El que este durmiendo lo iba a olvidar igual al empezar su
+        // proximo trabajo; esto es para el que esta corriendo uno.
+        for c in kernel_core::cores::all() {
+            irq::wake(c.id);
+        }
+        Ok(())
     }
 
     fn set_interrupts(&mut self, on: bool) {
@@ -191,10 +202,10 @@ impl Platform for X86_64 {
         bytes: u64,
         allow: bool,
     ) -> Result<(), &'static str> {
-        let Some(unit) = hw.iommu else {
+        if hw.iommu.is_none() {
             return Err("this machine does not report an IOMMU");
-        };
-        iommu::set_access(&unit, device, start, bytes, allow)
+        }
+        iommu::set_access(device, start, bytes, allow)
     }
 
     fn wake_core(&mut self, id: u64) {
@@ -269,6 +280,9 @@ impl core::fmt::Write for SerialText {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for b in s.as_bytes() {
             uart::write_byte(*b);
+            // Y a la pantalla: en una PC sin puerto serie es lo unico que hay, y
+            // esto es lo ultimo que el kernel va a decir.
+            kernel_core::screen::put(*b);
         }
         Ok(())
     }
@@ -284,11 +298,11 @@ pub extern "efiapi" fn efi_main(image: *mut c_void, systab: *mut c_void) -> usiz
     // Al volver de acá la máquina es nuestra y los Boot Services ya no existen.
     let machine = unsafe { boot_uefi::take_machine(image, systab.cast()) };
 
-    // El trampolin con el que se arrancan los otros nucleos pasa por una pagina
-    // baja y fija, y el mapa del firmware la informa como libre. Se marca como
-    // del kernel **en el mapa**, asi el agente la ve ocupada en vez de
-    // reclamarla y quedarse sin poder arrancar nucleos (P4).
-    let machine = unsafe { boot_uefi::reserve_for_kernel(machine, smp::TRAMPOLINE, 4096) };
+    // El trampolin con el que se arrancan los otros nucleos pasa por dos paginas
+    // bajas y fijas, y el mapa del firmware las informa como libres. Se marcan como
+    // del kernel **en el mapa**, asi el agente las ve ocupadas en vez de
+    // reclamarlas y quedarse sin poder arrancar nucleos (P4).
+    let machine = unsafe { boot_uefi::reserve_for_kernel(machine, smp::TRAMPOLINE, smp::TRAMPOLINE_BYTES) };
 
     // Ya no queda nada por pedirle al firmware, asi que se abandona su pila.
     unsafe {
@@ -317,6 +331,10 @@ pub fn platform() -> impl Platform {
 
 /// Corre ya sobre la pila propia del kernel.
 extern "C" fn boot_core() -> ! {
+    // Con los timbres cerrados hasta que haya quien los atienda. El firmware los
+    // deja como quiere, y uno de los suyos que entre con las tablas cambiadas
+    // cae en cualquier lado.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
     kernel_core::main(&mut platform())
 }
 
@@ -350,9 +368,11 @@ unsafe fn jump_to_own_stack() -> ! {
 
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    // D7: los faults son datos. Todavía no hay canal para reportarlos, así que
-    // por ahora el núcleo se detiene en silencio.
+fn panic(info: &PanicInfo) -> ! {
+    // Se cuenta y se para. Un panic del kernel es un bug, y detenerse callado es
+    // dejar al que mira sin nada con que encontrarlo.
+    use core::fmt::Write;
+    let _ = write!(SerialText, "\r\nkernel panic: {info}\r\n");
     loop {
         unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) }
     }
@@ -374,21 +394,11 @@ pub mod clock {
 
     /// Le pregunta al CPU por una de sus hojas de informacion.
     pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
-        let (mut a, mut b, mut c, mut d): (u32, u32, u32, u32);
-        unsafe {
-            core::arch::asm!(
-                // `rbx` lo pide el ABI de vuelta como estaba, asi que se guarda.
-                "xchg {b:e}, ebx",
-                "cpuid",
-                "xchg {b:e}, ebx",
-                b = out(reg) b,
-                inout("eax") leaf => a,
-                inout("ecx") 0u32 => c,
-                out("edx") d,
-                options(nostack, preserves_flags),
-            );
-        }
-        (a, b, c, d)
+        // La de la biblioteca, y no una escrita aca: la de antes guardaba la
+        // mitad de abajo de `rbx`, y en 64 bits tocar esa mitad **pone la de
+        // arriba en cero**. El compilador creia que su puntero seguia entero.
+        let r = core::arch::x86_64::__cpuid_count(leaf, 0);
+        (r.eax, r.ebx, r.ecx, r.edx)
     }
 
     /// Cuantas hojas de CPUID tiene este CPU. Preguntar por una que no existe
@@ -420,7 +430,7 @@ pub mod clock {
         // lo que uno espera: se mide un pedazo corto y se comparan solo los bits
         // que seguro existen.
         let mask: u32 = if timer.wide { u32::MAX } else { 0x00FF_FFFF };
-        // Un cuarto de vuelta de un contador de 24 bits son ~4.7 ms. Alcanza
+        // Un doscientosavo de segundo, o sea 5 ms. Alcanza
         // para medir con precision de sobra y no demora el arranque.
         let span = kernel_core::acpi::TIMER_HZ as u32 / 200;
 
@@ -438,7 +448,9 @@ pub mod clock {
             rounds += 1;
             // Red: si el contador no avanza —porque el puerto no era ese— esto
             // no puede quedarse girando en el arranque.
-            if rounds > 200_000_000 {
+            // Cada lectura de un puerto es un viaje al aparato: cinco millones ya
+            // son segundos, y lo que se espera son milisegundos.
+            if rounds > 5_000_000 {
                 return;
             }
             core::hint::spin_loop();

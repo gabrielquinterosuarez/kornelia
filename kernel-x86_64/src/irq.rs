@@ -92,6 +92,9 @@ static mut APIC_HZ: u64 = 0;
 /// va a llegar es peor que no ofrecerlo (P4).
 static mut DEADLINE_READY: bool = false;
 
+/// El instante en que vence el plazo armado, en pasos del TSC.
+static mut UNTIL: Option<u64> = None;
+
 pub fn deadline_ready() -> bool {
     unsafe { DEADLINE_READY }
 }
@@ -103,7 +106,7 @@ pub fn deadline_ready() -> bool {
 /// Despues de que la IDT y el APIC local esten puestos.
 pub unsafe fn install_deadline(tsc_hz: u64) -> Result<(), &'static str> {
     if APIC == 0 {
-        return Err("no hay APIC local");
+        return Err("the local APIC is not on");
     }
     if tsc_hz == 0 {
         // Sin un reloj del que se sepa el ritmo no hay contra que medir, y sin
@@ -135,7 +138,7 @@ pub unsafe fn install_deadline(tsc_hz: u64) -> Result<(), &'static str> {
     // Baja, asi que la resta va al reves.
     let ticked = start_apic.wrapping_sub(end_apic) as u64;
     if ticked == 0 || elapsed_tsc == 0 {
-        return Err("el reloj del APIC no avanza");
+        return Err("the APIC clock does not advance");
     }
     APIC_HZ = ticked.saturating_mul(tsc_hz) / elapsed_tsc;
     if APIC_HZ == 0 {
@@ -158,6 +161,7 @@ pub unsafe fn set_deadline(at: Option<u64>) {
     if APIC == 0 || APIC_HZ == 0 {
         return;
     }
+    UNTIL = at;
     let Some(when) = at else {
         // Cuenta cero: desarmado.
         core::ptr::write_volatile((APIC + TMICT) as *mut u32, 0);
@@ -179,31 +183,6 @@ pub unsafe fn set_deadline(at: Option<u64>) {
     core::ptr::write_volatile((APIC + TMICT) as *mut u32, count.clamp(1, u32::MAX as u64) as u32);
 }
 
-/// Vencio el plazo que el agente declaro para su codigo.
-///
-/// Corta lo que este corriendo, con el mismo desvio que un fault y que el corte
-/// pedido de afuera. Es la unica forma de recuperar el nucleo que atiende el
-/// protocolo: ahi el codigo del agente corre sin privilegio (D29) asi que las
-/// interrupciones entran, pero el que tendria que mirar el reloj es justamente
-/// el que se colgo.
-#[no_mangle]
-extern "sysv64" fn irq_deadline_rust(frame: *mut Frame) {
-    // SAFETY: el APIC de este nucleo esta donde el identity map lo cubre.
-    unsafe {
-        if APIC != 0 {
-            core::ptr::write_volatile((APIC + EOI) as *mut u32, 0);
-        }
-        // Y desarmarlo, o vuelve a avisar en cuanto se habiliten los timbres.
-        set_deadline(None);
-    }
-
-    if crate::percpu::armed() == 0 {
-        return;
-    }
-    kernel_core::work::mark_cancelled(crate::percpu::slot());
-    // SAFETY: el stub paso el marco que el procesador apilo.
-    unsafe { divert(&mut *frame) };
-}
 /// Registro de interrupcion espuria: su bit 8 prende el APIC local.
 const SVR: u64 = 0xF0;
 
@@ -220,6 +199,9 @@ core::arch::global_asm!(
 // Salva los registros que la convencion de llamadas permite pisar: esto
 // interrumpe codigo cualquiera, que no tiene idea de que va a pasar.
 irq_serial_stub:
+"#,
+    crate::percpu::entering!(),
+    r#"
     push rax
     push rcx
     push rdx
@@ -250,85 +232,14 @@ irq_serial_stub:
     pop rax
     iretq
 
-.globl irq_deadline_stub
-
-// Lo que corre cuando vence el plazo que el agente declaro. Igual que el del
-// despertador: guarda lo que va a tocar y le pasa al handler el marco, que es lo
-// unico con lo que se puede cambiar a donde vuelve.
-irq_deadline_stub:
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push rbx
-
-    lea rdi, [rsp + 80]
-    mov rbx, rsp
-    and rsp, -16
-    call irq_deadline_rust
-    mov rsp, rbx
-
-    pop rbx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    iretq
-
-.globl irq_wake_stub
-
-// Lo que corre cuando a un nucleo reclamado lo despiertan. No tiene nada que
-// hacer: alcanza con que el `hlt` haya vuelto, porque el trabajo ya estaba en
-// el buzon antes de que sonara. Solo avisa que atendio.
-irq_wake_stub:
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push rbx
-
-    // El marco que armo el procesador esta **arriba** de los diez registros que
-    // acabamos de guardar: son 80 bytes. Se le pasa el puntero al handler para
-    // que pueda cambiar a donde vuelve el `iretq` — es la unica forma de sacar a
-    // este nucleo de un bucle del que no sale solo.
-    lea rdi, [rsp + 80]
-    mov rbx, rsp
-    and rsp, -16
-    call irq_wake_rust
-    mov rsp, rbx
-
-    pop rbx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    iretq
-
 .globl irq_mailbox_stub
 
 // Lo que corre cuando el agente toca el timbre del buzon. Solo despierta: el
 // trabajo lo hace el bucle cuando termina lo que estaba haciendo.
 irq_mailbox_stub:
+"#,
+    crate::percpu::entering!(),
+    r#"
     push rax
     push rcx
     push rdx
@@ -359,78 +270,91 @@ irq_mailbox_stub:
 "#
 );
 
+core::arch::global_asm!(
+    r#"
+.section .text
+.globl irq_spurious_stub
+// Nadie llamo. Ni siquiera hay que avisar que se atendio.
+irq_spurious_stub:
+    iretq
+"#
+);
+
 extern "sysv64" {
+    fn irq_spurious_stub();
     fn irq_serial_stub();
     fn irq_mailbox_stub();
     fn irq_wake_stub();
     fn irq_deadline_stub();
 }
 
-/// El marco que el procesador apila al entrar a una interrupcion.
+/// Atiende las dos interrupciones que pueden **cortar** lo que esta corriendo.
 ///
-/// Es el mismo que mira el handler de faults. Cambiarlo cambia a donde vuelve
-/// el `iretq`, y eso es lo que permite desviar la ejecucion.
-#[repr(C)]
-struct Frame {
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
-}
-
-/// Atiende el despertador, y **corta el trabajo si se pidio**.
+/// Despertar no trae informacion —la trae el buzon— asi que normalmente el
+/// despertador solo avisa que atendio. Pero el mismo timbre sirve para lo
+/// contrario: si alguien pidio cortar lo que corre aca, este es el unico momento
+/// en que se puede hacer, porque **desde otro nucleo no se puede desviar la
+/// ejecucion de este**: solo pedirle que se desvie solo.
 ///
-/// Despertar no trae informacion —la trae el buzon— asi que normalmente esto
-/// solo avisa que atendio. Pero el mismo timbre sirve para lo contrario: si
-/// alguien pidio cortar lo que corre aca, este es el unico momento en que se
-/// puede hacer, porque **desde otro nucleo no se puede desviar la ejecucion de
-/// este**: solo pedirle que se desvie solo.
+/// La otra es el plazo que el agente declaro para su codigo. Es la unica forma
+/// de recuperar el nucleo que atiende el protocolo: ahi el codigo del agente
+/// corre sin privilegio (D29) asi que las interrupciones entran, pero el que
+/// tendria que mirar el reloj es justamente el que se colgo.
 ///
 /// El desvio es el mismo que usa un fault: se le cambia el destino al `iretq`
 /// para que aterrice en el punto de recuperacion de `exec` en vez de volver al
 /// codigo. Con eso, un bucle del que el codigo del agente no sale se convierte
 /// en una respuesta (P5).
-#[no_mangle]
-extern "sysv64" fn irq_wake_rust(frame: *mut Frame) {
-    // SAFETY: cada nucleo tiene su APIC local en la misma direccion, que el
-    // identity map cubre.
-    unsafe {
-        let apic = APIC;
-        if apic != 0 {
-            core::ptr::write_volatile((apic + EOI) as *mut u32, 0);
+pub fn cut(m: &mut crate::idt::Frame) {
+    // SAFETY: cada nucleo tiene su APIC local en la misma direccion.
+    unsafe { eoi() };
+    let slot = crate::percpu::slot();
+    let running = crate::percpu::armed() != 0;
+
+    if m.vector == DEADLINE_VECTOR as u64 {
+        // SAFETY: es el reloj de este nucleo.
+        unsafe {
+            // Este reloj cuenta hasta 2^32, que a un GHz son cuatro segundos. Un
+            // plazo mas largo avisa antes de tiempo: se vuelve a armar por lo que
+            // falta. Antes se lo tomaba por vencido.
+            if let Some(until) = UNTIL {
+                if crate::clock::ticks() < until {
+                    set_deadline(Some(until));
+                    return;
+                }
+            }
+            set_deadline(None);
+        }
+        if !running {
+            // Vencio antes de que el codigo empezara. Se deja pedido, y `exec`
+            // lo mira justo antes de saltar.
+            kernel_core::work::ask_cancel(slot);
+            return;
+        }
+        kernel_core::work::mark_cancelled(slot);
+    } else {
+        // Los permisos de las paginas pudieron haber cambiado, y en x86 eso no
+        // le llega solo a los otros nucleos: hay que avisarles, y es este aviso.
+        // SAFETY: recargar la misma raiz.
+        unsafe { crate::paging::forget_translations() };
+        // Solo se desvia si hay un `exec` en curso: sin punto de recuperacion no
+        // hay a donde volver, y desviar seria saltar a basura.
+        if !running || !kernel_core::work::take_cancel(slot) {
+            return;
         }
     }
-
-    let slot = crate::percpu::slot();
-    // Solo se desvia si hay un `exec` en curso: sin punto de recuperacion no
-    // hay a donde volver, y desviar seria saltar a basura.
-    if crate::percpu::armed() == 0 || !kernel_core::work::take_cancel(slot) {
-        return;
-    }
-
-    // SAFETY: el stub paso el marco que el procesador apilo, que esta en la
-    // pila de este nucleo.
-    unsafe { divert(&mut *frame) };
+    crate::idt::save_cut(m);
+    crate::idt::divert(m);
 }
 
-/// Le cambia el destino al `iretq`: en vez de volver al codigo del agente,
-/// vuelve al punto de recuperacion de `exec`.
+/// Le dice al APIC de este nucleo "ya atendi".
 ///
-/// Lo usan los dos handlers que sacan a un nucleo de donde estaba —el corte
-/// pedido de afuera y el plazo vencido— y es el mismo desvio que hace el de
-/// faults. Va sobre el marco corto que apila una interrupcion: el de las
-/// excepciones lleva ademas todos los registros que guarda su stub, asi que los
-/// tipos no son el mismo.
-fn divert(m: &mut Frame) {
-    m.rip = crate::percpu::return_point();
-    // Si el codigo venia de anillo 3, volver ahi con una direccion del kernel
-    // fallaria: hay que volver tambien de anillo. Es lo mismo que hace el
-    // handler de faults, y por el mismo motivo.
-    if m.cs & 3 != 0 {
-        m.cs = crate::gdt::CODE as u64;
-        m.ss = crate::gdt::DATA as u64;
-        m.rsp = crate::percpu::kernel_stack();
+/// # Safety
+///
+/// Solo desde una interrupcion que haya entrado por el.
+unsafe fn eoi() {
+    if APIC != 0 {
+        core::ptr::write_volatile((APIC + EOI) as *mut u32, 0);
     }
 }
 
@@ -445,12 +369,7 @@ extern "sysv64" fn irq_serial_rust() {
     }
 
     // SAFETY: `install` dejo la direccion del APIC, que el identity map cubre.
-    unsafe {
-        let apic = APIC;
-        if apic != 0 {
-            core::ptr::write_volatile((apic + EOI) as *mut u32, 0);
-        }
-    }
+    unsafe { eoi() };
 }
 
 /// Anota que sono y avisa que ya atendio. Nada mas.
@@ -459,12 +378,7 @@ extern "sysv64" fn irq_mailbox_rust() {
     kernel_core::channel::rang();
 
     // SAFETY: `install` dejo la direccion del APIC, que el identity map cubre.
-    unsafe {
-        let apic = APIC;
-        if apic != 0 {
-            core::ptr::write_volatile((apic + EOI) as *mut u32, 0);
-        }
-    }
+    unsafe { eoi() };
 }
 
 // --- El IO-APIC -------------------------------------------------------------
@@ -475,6 +389,79 @@ extern "sysv64" fn irq_mailbox_rust() {
 unsafe fn ioapic_write(base: u64, reg: u32, value: u32) {
     core::ptr::write_volatile(base as *mut u32, reg);
     core::ptr::write_volatile((base + 0x10) as *mut u32, value);
+}
+
+unsafe fn ioapic_read(base: u64, reg: u32) -> u32 {
+    core::ptr::write_volatile(base as *mut u32, reg);
+    core::ptr::read_volatile((base + 0x10) as *const u32)
+}
+
+/// Bit 16 de una entrada: callada.
+const IOAPIC_MASKED: u32 = 1 << 16;
+
+/// Que registro es el de ese numero de interrupcion, **si existe**.
+///
+/// Cuantas entradas hay lo dice el IO-APIC (P4). Preguntarlo no es prolijidad:
+/// el selector de registro tiene ocho bits, asi que un numero grande daba la
+/// vuelta y caia en la entrada de otro. El 132 caia en la del cable serie.
+unsafe fn ioapic_entry(io: &kernel_core::acpi::IoApic, interrupt: u32) -> Option<u32> {
+    let entry = interrupt.checked_sub(io.gsi_base)?;
+    let last = (ioapic_read(io.address, 1) >> 16) & 0xFF;
+    (entry <= last).then_some(0x10 + entry * 2)
+}
+
+/// El vector de las interrupciones que no son de nadie.
+///
+/// El APIC la entrega cuando una se retiro justo antes de atenderla. El firmware
+/// la deja apuntando a donde quiere, que en nuestra tabla puede ser una
+/// excepcion o nada: una de estas se leia como un fault del kernel. Los cuatro
+/// bits de abajo en uno, porque hay APICs donde estan fijos asi.
+const SPURIOUS_VECTOR: u8 = 0xFF;
+
+/// El registro que dice en que modo esta el APIC de este nucleo.
+const IA32_APIC_BASE: u32 = 0x1B;
+const X2APIC_ON: u32 = 1 << 10;
+const APIC_ON: u32 = 1 << 11;
+
+/// Deja el APIC de **este** nucleo prendido y hablando por memoria.
+unsafe fn prepare_apic(base: u64) -> Result<(), &'static str> {
+    let (low, high): (u32, u32);
+    core::arch::asm!("rdmsr", in("ecx") IA32_APIC_BASE, out("eax") low, out("edx") high,
+                     options(nomem, nostack, preserves_flags));
+    if low & X2APIC_ON != 0 {
+        // En ese modo se le habla por registros del CPU y la ventana de memoria
+        // no contesta: el kernel creia haberlo programado y el nucleo se dormia
+        // para siempre. Se vuelve al de siempre, que pasa por apagarlo. Hay CPUs
+        // que no lo permiten, y lo dicen en un registro.
+        if x2apic_is_locked() {
+            return Err("the APIC is locked in x2APIC mode");
+        }
+        for value in [low & !(X2APIC_ON | APIC_ON), (low & !X2APIC_ON) | APIC_ON] {
+            core::arch::asm!("wrmsr", in("ecx") IA32_APIC_BASE, in("eax") value,
+                             in("edx") high, options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    crate::idt::set_gate(SPURIOUS_VECTOR as usize, irq_spurious_stub as *const () as u64)?;
+    core::ptr::write_volatile((base + SVR) as *mut u32, (1 << 8) | SPURIOUS_VECTOR as u32);
+    Ok(())
+}
+
+/// Si este CPU no deja salir del modo x2APIC.
+unsafe fn x2apic_is_locked() -> bool {
+    let read = |msr: u32| -> u32 {
+        let low: u32;
+        core::arch::asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") _,
+                         options(nomem, nostack, preserves_flags));
+        low
+    };
+    let leaf7 = core::arch::x86_64::__cpuid(0).eax >= 7;
+    // Que exista IA32_ARCH_CAPABILITIES lo dice CPUID; que exista el registro de
+    // estado, un bit de aquel. Leer uno que no esta es un fault.
+    leaf7
+        && core::arch::x86_64::__cpuid_count(7, 0).edx & (1 << 29) != 0
+        && read(0x10A) & (1 << 21) != 0
+        && read(0xBD) & 1 != 0
 }
 
 /// Programa el timbre del cable serie y lo enciende.
@@ -491,24 +478,23 @@ pub unsafe fn install(hw: &Hardware) -> Result<u8, &'static str> {
     let Some(io) = hw.ioapic else {
         return Err("the machine does not report an IO-APIC");
     };
+    prepare_apic(apic.address)?;
     APIC = apic.address;
 
-    // Prender el APIC local, por si el firmware lo dejo apagado.
-    let svr = core::ptr::read_volatile((apic.address + SVR) as *const u32);
-    core::ptr::write_volatile((apic.address + SVR) as *mut u32, svr | (1 << 8));
+    // Y el controlador viejo de la PC, callado: sigue estando, y una suya entra
+    // por los vectores de las excepciones.
+    core::arch::asm!("out 0x21, al", "out 0xA1, al", in("al") 0xFFu8,
+                     options(nomem, nostack, preserves_flags));
 
     // El numero de timbre en la tabla de excepciones.
     crate::idt::set_gate(SERIAL_VECTOR as usize, irq_serial_stub as *const () as u64)?;
 
     // A que numero global corresponde el cable 4 en ESTA maquina.
     let gsi = hw.gsi_of(SERIAL_CABLE);
-    if gsi < io.gsi_base {
+    // Cada entrada de ruteo son dos registros.
+    let Some(reg) = ioapic_entry(&io, gsi) else {
         return Err("this IO-APIC does not serve the serial line");
-    }
-    let entry = gsi - io.gsi_base;
-
-    // Cada entrada de ruteo son dos registros, a partir del 0x10.
-    let reg = 0x10 + entry * 2;
+    };
 
     // A quien: este nucleo.
     ioapic_write(io.address, reg + 1, (crate::smp::this_core() as u32) << 24);
@@ -549,8 +535,7 @@ pub unsafe fn prepare_worker() -> Result<(), &'static str> {
     if APIC == 0 {
         return Err("the APIC is not on yet");
     }
-    let svr = core::ptr::read_volatile((APIC + SVR) as *const u32);
-    core::ptr::write_volatile((APIC + SVR) as *mut u32, svr | (1 << 8));
+    prepare_apic(APIC)?;
 
     crate::idt::set_gate(WAKE_VECTOR as usize, irq_wake_stub as *const () as u64)
 }
@@ -571,10 +556,23 @@ pub fn stop(id: u64) -> bool {
         if APIC == 0 {
             return false;
         }
-        core::ptr::write_volatile((APIC + ICR_HIGH) as *mut u32, (id as u32) << 24);
-        core::ptr::write_volatile((APIC + ICR_LOW) as *mut u32, 4 << 8);
+        send(id, 4 << 8);
     }
     true
+}
+
+/// Manda un aviso a otro nucleo: primero a quien, despues que.
+///
+/// Con los timbres cerrados entre las dos: un handler del agente que toque un
+/// timbre justo en el medio cambiaba el destinatario.
+unsafe fn send(id: u64, command: u32) {
+    let flags: u64;
+    core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+    core::ptr::write_volatile((APIC + ICR_HIGH) as *mut u32, (id as u32) << 24);
+    core::ptr::write_volatile((APIC + ICR_LOW) as *mut u32, command);
+    if flags & (1 << 9) != 0 {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
 }
 
 pub fn wake(id: u64) {
@@ -584,8 +582,7 @@ pub fn wake(id: u64) {
         if apic == 0 {
             return;
         }
-        core::ptr::write_volatile((apic + ICR_HIGH) as *mut u32, (id as u32) << 24);
-        core::ptr::write_volatile((apic + ICR_LOW) as *mut u32, WAKE_VECTOR as u32);
+        send(id, WAKE_VECTOR as u32);
     }
 }
 
@@ -649,6 +646,9 @@ AGENT_STUB 7
 // El prologo y el epilogo que D9 dice que pone el kernel. Salva lo que la
 // convencion de llamadas permite pisar, llama, restaura, y avisa que atendio.
 agent_comun:
+"#,
+    crate::percpu::entering!(),
+    r#"
     push rax
     push rcx
     push rdx
@@ -702,22 +702,54 @@ extern "sysv64" fn irq_agent_rust(slot: u64) {
 
     if let Some(h) = kernel_core::handlers::at(slot) {
         kernel_core::handlers::served(slot);
+        // Con red (P5). Su fault llegaba al mismo lugar que uno del kernel y
+        // detenia la maquina; ahora queda anotado, y a ese handler no se lo
+        // llama mas: volveria a fallar en cada interrupcion.
         // SAFETY: la direccion salio de un reclamo vigente del agente, y el
         // identity map cubre toda la memoria. Lo que haya ahi puede ser
         // cualquier cosa — de eso se trata (P2).
-        unsafe {
-            let f: extern "sysv64" fn() = core::mem::transmute(h.entry);
-            f();
+        if h.fault.is_none() && !unsafe { crate::guarded::call(h.entry) } {
+            let (cause, pc) = crate::idt::last()
+                .map(|f| (f.cause, f.pc))
+                .unwrap_or((kernel_core::fault::Cause::Unknown, 0));
+            kernel_core::handlers::failed(slot, cause, pc);
+            // SAFETY: la ranura esta instalada.
+            unsafe { silence(slot) };
         }
     }
 
+    // Pase lo que pase se avisa que se atendio: sin eso, el APIC no vuelve a
+    // entregar ninguna de esta prioridad ni de las de abajo.
     // SAFETY: `install` dejo la direccion del APIC.
-    unsafe {
-        let apic = APIC;
-        if apic != 0 {
-            core::ptr::write_volatile((apic + EOI) as *mut u32, 0);
-        }
+    unsafe { eoi() };
+}
+
+/// Por que entrada del IO-APIC entra cada ranura, si entra por un cable.
+static mut ROUTES: [Option<(u64, u32)>; kernel_core::handlers::MAX] =
+    [None; kernel_core::handlers::MAX];
+
+/// Enmascara el cable de esa ranura.
+unsafe fn silence(slot: usize) {
+    if let Some((base, reg)) = ROUTES[slot] {
+        ioapic_write(base, reg, IOAPIC_MASKED);
     }
+}
+
+/// Saca el handler de esa ranura.
+///
+/// # Safety
+///
+/// La ranura tiene que haber quedado instalada.
+pub unsafe fn uninstall_agent(slot: usize) {
+    if slot >= kernel_core::handlers::MAX {
+        return;
+    }
+    silence(slot);
+    ROUTES[slot] = None;
+    // La entrada de la tabla vuelve al stub del kernel. Con un handler crudo
+    // apuntaba directo al codigo del agente, que es justo lo que se va. Si el
+    // aparato insiste, el stub no encuentra a quien llamar y solo avisa.
+    let _ = crate::idt::set_gate(AGENT_VECTOR as usize + slot, AGENT_STUBS[slot]);
 }
 
 /// Rutea una interrupcion de aparato al codigo del agente.
@@ -783,9 +815,9 @@ pub unsafe fn install_agent(
     let Some(io) = hw.ioapic else {
         return Err(Error::NoSuchInterrupt);
     };
-    if interrupt < io.gsi_base {
+    let Some(reg) = ioapic_entry(&io, interrupt) else {
         return Err(Error::NoSuchInterrupt);
-    }
+    };
     // El cable del serie no se entrega: seria quedarse sin cordon.
     if interrupt == hw.gsi_of(SERIAL_CABLE) {
         return Err(Error::IsKernels);
@@ -804,8 +836,7 @@ pub unsafe fn install_agent(
 
     crate::idt::set_gate(vector as usize, target).map_err(|_| Error::NoSuchInterrupt)?;
 
-    let entry = interrupt - io.gsi_base;
-    let reg = 0x10 + entry * 2;
+    ROUTES[slot] = Some((io.address, reg));
     ioapic_write(io.address, reg + 1, (crate::smp::this_core() as u32) << 24);
     ioapic_write(io.address, reg, vector as u32);
 

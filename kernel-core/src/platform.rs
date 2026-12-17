@@ -49,14 +49,15 @@ impl Clock {
 /// Devuelve `true` si la condición se cumplió, `false` si se agotó el plazo.
 pub fn wait_until<P: Platform>(p: &mut P, ms: u64, rounds: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = p.clock().map(|c| p.ticks().wrapping_add(c.ticks_for_ms(ms)));
+    let began = p.ticks();
     let mut spun = 0u64;
     while !done() {
         match deadline {
-            // Con reloj, lo que corta es el tiempo. El tope de vueltas sigue
-            // como red por si el reloj no avanza, y por eso tiene que estar muy
-            // por encima: una red que se dispara antes que lo que cuida no es
-            // una red.
+            // Con reloj, lo que corta es el tiempo. Las vueltas quedan de red para
+            // un reloj que no avanza, y se mira **eso**: un tope a secas se puede
+            // disparar antes que lo que cuida, y ahí no es una red.
             Some(until) if p.ticks() >= until => return false,
+            Some(_) if spun >= rounds && p.ticks() == began => return false,
             None if spun >= rounds => return false,
             _ => {}
         }
@@ -116,9 +117,9 @@ pub trait Platform {
     /// Por qué registros pasan los argumentos en esta máquina, como índices
     /// dentro de `REGISTERS`.
     ///
-    /// Existe porque hay dos lugares donde el kernel le pasa algo a código que
-    /// no escribió: `exec` le pone en el primero su propia dirección, y el
-    /// arranque le pone al blob en el segundo la ventanilla del protocolo.
+    /// Existe porque el kernel le pasa cosas a código que no escribió: en el
+    /// primero va su propia dirección, y por los cuatro viaja un pedido cuando ese
+    /// código usa la puerta de servicio.
     ///
     /// Son los de la ABI de C **con la que se compila este kernel**, para que el
     /// código del agente pueda ser una función compilada para el mismo target.
@@ -332,6 +333,21 @@ pub trait Platform {
         slot: usize,
         raw: bool,
     ) -> Result<Doorbell, handlers::Error>;
+
+    /// Deja callada la interrupción de esa ranura y olvida a quién llamaba.
+    ///
+    /// Es la contracara de `install_irq` e `install_msi`, y hace falta en dos
+    /// momentos: cuando el agente devuelve la memoria donde vive su handler, y
+    /// cuando el handler falló. Sin esto, la interrupción siguiente saltaba con
+    /// privilegio a lo que hubiera quedado en esa memoria.
+    ///
+    /// Un aparato que dispara por escritura (MSI) no se puede callar desde acá:
+    /// lo que se garantiza es que, si insiste, no se llame a nadie.
+    ///
+    /// # Safety
+    ///
+    /// `slot` tiene que haber quedado instalada, y con `interrupt`.
+    unsafe fn uninstall_irq(&mut self, interrupt: u32, slot: usize);
 
     /// Marca un rango como alcanzable —o no— desde el nivel sin privilegio.
     ///

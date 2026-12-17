@@ -53,12 +53,8 @@ pub fn span_gib(m: &Machine) -> u64 {
     cap.div_ceil(GIB)
 }
 
-/// Cuantos rangos se pueden mapear a pedido, ya arrancada la maquina.
-///
-/// Ocho alcanza para los aparatos de una maquina. Si no alcanzara, se dice en
-/// vez de mapear a medias: media ventana de registros es peor que ninguna,
-/// porque el aparato contesta hasta la mitad y calla el resto.
-const MAX_EXTRA: usize = 8;
+/// Hasta donde llegan las tablas de las dos arquitecturas, en GiB: 4 TiB.
+const REACH_GIB: usize = 4096;
 
 /// Lo que se mapeo **despues** del arranque, porque el agente lo pidio.
 ///
@@ -67,25 +63,19 @@ const MAX_EXTRA: usize = 8;
 /// controlador NVMe de la maquina de prueba aparece en 512 GiB y el mapa llega
 /// a 257. Antes eso era un `unmapped` y el aparato quedaba inalcanzable, o sea
 /// que el kernel era la razon por la que no se podia usar (P1).
-static mut EXTRA: [Option<(u64, u64)>; MAX_EXTRA] = [None; MAX_EXTRA];
+///
+/// Un bit por GiB, que es el grano con el que se mapea. Antes era una lista de
+/// ocho rangos que nunca se vaciaba: al noveno aparato, el kernel volvia a ser la
+/// razon por la que no se podia usar, hasta reiniciar.
+static mut EXTRA: [u64; REACH_GIB / 64] = [0; REACH_GIB / 64];
 
-/// Anota un rango recien mapeado. `false` si ya no queda lugar.
-pub fn note_mapped(start: u64, end: u64) -> bool {
+/// Anota un rango recien mapeado.
+pub fn note_mapped(start: u64, end: u64) {
     // SAFETY: se llama desde el nucleo del protocolo, que atiende de a uno.
     let extra = unsafe { &mut *core::ptr::addr_of_mut!(EXTRA) };
-    for slot in extra.iter_mut() {
-        match slot {
-            // Ya estaba: mapear dos veces el mismo BAR no es un error, es el
-            // agente reclamandolo, soltandolo y volviendolo a reclamar.
-            Some((s, e)) if *s <= start && end <= *e => return true,
-            None => {
-                *slot = Some((start, end));
-                return true;
-            }
-            _ => {}
-        }
+    for gib in start / GIB..end.div_ceil(GIB).min(REACH_GIB as u64) {
+        extra[gib as usize / 64] |= 1 << (gib % 64);
     }
-    false
 }
 
 /// Si el CPU puede tocar ese rango: porque la maquina lo informo en el mapa, o
@@ -96,13 +86,18 @@ pub fn covers(m: &Machine, start: u64, end: u64) -> bool {
     }
     // SAFETY: solo lectura, y quien escribe es un solo nucleo.
     let extra = unsafe { &*core::ptr::addr_of!(EXTRA) };
-    extra.iter().flatten().any(|(s, e)| *s <= start && end <= *e)
+    let (first, last) = (start / GIB, end.div_ceil(GIB));
+    // Los que el mapa ya cubre valen aunque el rango siga mas arriba.
+    let known = span_gib(m);
+    last <= REACH_GIB as u64
+        && (first..last)
+            .all(|gib| gib < known || extra[gib as usize / 64] & (1 << (gib % 64)) != 0)
 }
 
 /// Olvida lo mapeado a pedido. Solo para los tests, que comparten estaticos.
 #[cfg(test)]
 pub fn forget_mapped() {
-    unsafe { EXTRA = [None; MAX_EXTRA] };
+    unsafe { EXTRA = [0; REACH_GIB / 64] };
 }
 
 /// Con que atributos hay que mapear la pagina numero `gib`.
@@ -111,9 +106,11 @@ pub fn forget_mapped() {
 /// dispositivo de una forma dificil de diagnosticar; no cachear RAM de verdad
 /// solo la hace lenta. El error caro y el barato no son simetricos.
 pub fn attr_of(m: &Machine, gib: u64) -> Attr {
-    let start_at = gib * GIB;
-    let end = start_at + GIB;
+    attr_in(m, gib * GIB, (gib + 1) * GIB)
+}
 
+/// Lo mismo, para un pedazo cualquiera.
+pub fn attr_in(m: &Machine, start_at: u64, end: u64) -> Attr {
     let mut has_memory = false;
 
     for r in m.regions {
@@ -127,9 +124,8 @@ pub fn attr_of(m: &Machine, gib: u64) -> Attr {
         // reservada que igual es RAM cacheable, y rangos que parecen RAM y no
         // se pueden cachear.
         //
-        // Un solo pedazo no cacheable adentro alcanza para que la pagina entera
-        // tenga que serlo, porque el grano del mapeo es 1 GiB. Por eso este
-        // caso corta y el otro solo anota.
+        // Un solo pedazo no cacheable adentro alcanza para que todo el bloque
+        // tenga que serlo. Por eso este caso corta y el otro solo anota.
         match r.caching {
             Caching::Uncacheable => return Attr::Device,
             Caching::WriteBack => has_memory = true,
@@ -183,23 +179,13 @@ pub struct Mapping {
 /// se informa en vez de que lo descubra chocandose.
 pub const BLOCK: u64 = 2 << 20;
 
-/// Si ese rango pisa memoria del kernel.
-///
-/// Es lo que decide si un pedazo se le puede dejar alcanzar al agente. La
-/// pregunta se hace sobre el mapa real y no sobre donde uno cree que esta el
-/// kernel: la respuesta la da la maquina (P4).
-pub fn touches_kernel(m: &Machine, start: u64, end: u64) -> bool {
-    m.regions
-        .iter()
-        .any(|r| r.kind == Kind::Kernel && r.start < end && r.end() > start)
-}
-
 /// Si esa pagina de 1 GiB necesita partirse en bloques mas chicos.
 ///
 /// Se parte por dos motivos, y los dos son el mismo: hay que poder decir cosas
 /// distintas de pedazos distintos.
 ///
-/// - **Tiene memoria del kernel adentro**: esos bloques nunca son del agente.
+/// - **Tiene memoria del kernel adentro**: comparte GiB con la libre, y con los
+///   registros de algun aparato, que no se cachean.
 /// - **Tiene memoria libre adentro**: de ahi salen los reclamos, y un reclamo
 ///   puede pedir ser alcanzable sin privilegio (D27). Si el pedazo entero fuera
 ///   un solo bloque de 1 GiB, marcarlo marcaria tambien todo lo que hay al lado.

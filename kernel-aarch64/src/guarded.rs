@@ -107,11 +107,76 @@ guarded_restore:
     str  x12, [x9, #8]
     str  x13, [x9, #16]
     ret
+
+.globl guarded_call
+// x0 = a donde saltar. Devuelve 0 si volvio, 1 si fallo.
+//
+// El mismo punto de recuperacion, pero alrededor de una llamada: es para los
+// handlers del agente. Como ese codigo puede fallar en cualquier lado, aca si hay
+// que guardar los registros que la convencion le prohibe pisar.
+guarded_call:
+    stp  x29, x30, [sp, #-128]!
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    stp  x25, x26, [sp, #64]
+    stp  x27, x28, [sp, #80]
+    mrs  x9,  tpidr_el1
+    ldp  x11, x12, [x9]
+    ldr  x13, [x9, #16]
+    stp  x11, x12, [sp, #96]
+    str  x13, [sp, #112]
+
+    adrp x10, guarded_call_recovery
+    add  x10, x10, :lo12:guarded_call_recovery
+    str  x10, [x9, #8]
+    mov  x10, sp
+    str  x10, [x9, #16]
+    mov  x10, #1
+    str  x10, [x9, #0]
+
+    blr  x0
+    mov  x0,  #0
+    b    guarded_call_restore
+
+guarded_call_recovery:
+    mrs  x9,  tpidr_el1
+    ldr  x10, [x9, #16]
+    mov  sp,  x10
+    mov  x0,  #1
+
+guarded_call_restore:
+    // El handler pudo haber abierto los timbres; lo que sigue los necesita
+    // cerrados.
+    msr  daifset, #2
+    mrs  x9,  tpidr_el1
+    ldp  x11, x12, [sp, #96]
+    ldr  x13, [sp, #112]
+    stp  x11, x12, [x9]
+    str  x13, [x9, #16]
+    ldp  x19, x20, [sp, #16]
+    ldp  x21, x22, [sp, #32]
+    ldp  x23, x24, [sp, #48]
+    ldp  x25, x26, [sp, #64]
+    ldp  x27, x28, [sp, #80]
+    ldp  x29, x30, [sp], #128
+    ret
 "#
 );
 
 extern "C" {
     fn guarded_access(addr: u64, width: u64, value: *mut u64, write: u64) -> u64;
+    fn guarded_call(entry: u64) -> u64;
+}
+
+/// Llama a un handler del agente. `false` si su codigo fallo; el detalle queda
+/// donde queda cualquier fault.
+///
+/// # Safety
+///
+/// `entry` tiene que estar mapeada y ser ejecutable con privilegio.
+pub unsafe fn call(entry: u64) -> bool {
+    guarded_call(entry) == 0
 }
 
 /// Lee `width` bytes. `None` si la maquina rechazo el acceso.

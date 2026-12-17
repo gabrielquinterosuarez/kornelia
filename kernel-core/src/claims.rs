@@ -78,6 +78,13 @@ pub enum Error {
     OutOfBounds,
     /// Se pidio alcanzable sin privilegio y no se pudo marcar.
     CannotGrant,
+    /// Cae en un hueco al que las tablas de paginas todavia no llegan. No sale
+    /// del kernel: quien atiende el pedido lo mapea y reintenta.
+    Unreached,
+    /// El kernel no pudo poner sus propias tablas de paginas. Las del firmware
+    /// siguen en uso y viven en memoria que el mapa informa como libre, asi que
+    /// entregar memoria seria poder entregarlas a ellas.
+    NotOurTables,
 }
 
 impl Error {
@@ -94,6 +101,8 @@ impl Error {
             Error::NoSuchHandle => "no-such-handle",
             Error::OutOfBounds => "out-of-bounds",
             Error::CannotGrant => "cannot-grant-user-access",
+            Error::Unreached => "unmapped",
+            Error::NotOurTables => "kernel-runs-on-firmware-page-tables",
         }
     }
 }
@@ -126,6 +135,17 @@ impl Default for Request {
 
 static mut TABLE: [Option<Claim>; MAX] = [None; MAX];
 
+/// Si el kernel corre sobre sus propias tablas de paginas.
+///
+/// Arranca en `false` porque es asi: hasta que se instalan, mandan las del
+/// firmware. El arranque ya decia por el cable que sin eso no se podia
+/// habilitar `mem.claim`, y lo habilitaba igual.
+static mut OUR_TABLES: bool = false;
+
+/// Lo anota el arranque, cuando las tablas quedaron puestas.
+pub fn own_page_tables() {
+    unsafe { OUR_TABLES = true };
+}
 
 /// Todos los reclamos vigentes.
 pub fn all() -> impl Iterator<Item = Claim> {
@@ -155,6 +175,9 @@ pub fn release(handle: u64) -> bool {
 
 /// Reclama memoria.
 pub fn claim(m: &Machine, r: Request) -> Result<Claim, Error> {
+    if !unsafe { OUR_TABLES } {
+        return Err(Error::NotOurTables);
+    }
     if r.bytes == 0 {
         return Err(Error::Empty);
     }
@@ -167,7 +190,8 @@ pub fn claim(m: &Machine, r: Request) -> Result<Claim, Error> {
     // en un solo lugar.
     let r = if r.user {
         Request {
-            bytes: r.bytes.next_multiple_of(crate::paging::BLOCK),
+            // Redondear algo enorme da la vuelta y pasa a ser cero.
+            bytes: r.bytes.checked_next_multiple_of(crate::paging::BLOCK).ok_or(Error::NoRoom)?,
             align: r.align.max(crate::paging::BLOCK),
             ..r
         }
@@ -220,7 +244,7 @@ fn claim_exact(m: &Machine, start: u64, bytes: u64) -> Result<Claim, Error> {
                 // Mas arriba de lo que las tablas de paginas alcanzan. Quien
                 // atiende el pedido lo mapea y reintenta (P1): decir que no
                 // seria que el kernel decida que aparatos existen.
-                return Err(Error::Unmapped);
+                return Err(Error::Unreached);
             }
             // Un hueco no dice nada de si se puede cachear, y suponerlo seria
             // inventar: el identity map lo trata como dispositivo justamente
@@ -327,10 +351,22 @@ pub fn range_of(handle: u64, off: u64, len: u64) -> Result<u64, Error> {
     Ok(c.start + off)
 }
 
+/// Si ese rango cae entero en **un** reclamo que el agente puede tocar sin
+/// privilegio.
+///
+/// Es lo que hace falta para que el kernel escriba donde le pide un codigo sin
+/// privilegio: si no se preguntara, ese codigo escribiria en cualquier lado
+/// usando las manos del kernel.
+pub fn user_owns(start: u64, bytes: u64) -> bool {
+    let Some(end) = start.checked_add(bytes) else { return false };
+    all().any(|c| c.user && c.start <= start && end <= c.end())
+}
+
 /// Borra la tabla. Solo para los tests: la maquina de verdad no olvida (D14).
 #[cfg(test)]
 pub fn reset() {
     unsafe {
+        OUR_TABLES = true;
         *core::ptr::addr_of_mut!(TABLE) = [None; MAX];
     }
     crate::handles::reset();

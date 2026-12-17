@@ -249,6 +249,133 @@ fn scan_one(b: &[u8], pos: usize, depth: u32) -> Result<usize, Scan> {
     }
 }
 
+/// Que paso con el byte que se le dio al `Scanner`.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum Step {
+    /// Falta: lo que hay es un prefijo valido.
+    More,
+    /// Con este byte el item quedo entero.
+    Done,
+    /// Esto no es CBOR.
+    Malformed,
+    /// Es CBOR, pero declara mas de lo que se esta dispuesto a guardar.
+    TooLarge,
+}
+
+/// Lo mismo que `scan`, pero **de a un byte y sin volver a empezar**.
+///
+/// El bucle del protocolo recibe bytes de a uno. Preguntarle a `scan` con cada
+/// uno recorria el pedido entero cada vez: con muchos items, el costo crecia con
+/// el cuadrado del largo.
+///
+/// Y como entiende lo que lee, sabe apenas lo lee que un item **no va a
+/// entrar**. Antes una cabecera que declaraba un largo imposible dejaba al
+/// kernel esperando sesenta y cuatro mil bytes que no iban a venir.
+#[derive(Clone, Copy)]
+pub struct Scanner {
+    /// Cuantos items faltan en cada nivel abierto.
+    left: [u64; MAX_DEPTH as usize],
+    depth: usize,
+    /// Bytes de una cadena que faltan, que no hay que mirar.
+    skip: u64,
+    /// Bytes de una cabecera que faltan, y lo que se lleva leido de ella.
+    head_need: u8,
+    major: u8,
+    value: u64,
+}
+
+impl Scanner {
+    /// Todo en cero a proposito: vive en un estatico, y uno que arranca en cero no
+    /// ocupa lugar en el archivo del kernel.
+    pub const fn new() -> Self {
+        Self {
+            left: [0; MAX_DEPTH as usize],
+            depth: 0,
+            skip: 0,
+            head_need: 0,
+            major: 0,
+            value: 0,
+        }
+    }
+
+    /// Vuelve a empezar, para el item siguiente.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Un byte mas. `limit` es lo mas largo que se acepta.
+    pub fn push(&mut self, b: u8, limit: u64) -> Step {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return if self.skip == 0 { self.item_done() } else { Step::More };
+        }
+        if self.head_need > 0 {
+            self.value = (self.value << 8) | b as u64;
+            self.head_need -= 1;
+            return if self.head_need == 0 { self.head_done(limit) } else { Step::More };
+        }
+        self.major = b >> 5;
+        match b & 0x1f {
+            small @ 0..=23 => {
+                self.value = small as u64;
+                self.head_done(limit)
+            }
+            wide @ 24..=27 => {
+                self.value = 0;
+                self.head_need = 1 << (wide - 24);
+                Step::More
+            }
+            // 28, 29 y 30 no existen, y 31 es largo indefinido.
+            _ => Step::Malformed,
+        }
+    }
+
+    fn head_done(&mut self, limit: u64) -> Step {
+        let items = match self.major {
+            0 | 1 | 7 => 0,
+            2 | 3 => {
+                if self.value > limit {
+                    return Step::TooLarge;
+                }
+                self.skip = self.value;
+                if self.skip > 0 {
+                    return Step::More;
+                }
+                0
+            }
+            4 => self.value,
+            5 => self.value.saturating_mul(2),
+            // La etiqueta: la sigue un item.
+            _ => 1,
+        };
+        if items == 0 {
+            return self.item_done();
+        }
+        // Cada item ocupa al menos un byte, asi que mas items que bytes no entran.
+        if items > limit {
+            return Step::TooLarge;
+        }
+        if self.depth == self.left.len() {
+            return Step::Malformed;
+        }
+        self.left[self.depth] = items;
+        self.depth += 1;
+        Step::More
+    }
+
+    /// Termino un item: si era el ultimo de su nivel, ese nivel tambien termino.
+    fn item_done(&mut self) -> Step {
+        while self.depth > 0 {
+            self.left[self.depth - 1] -= 1;
+            if self.left[self.depth - 1] > 0 {
+                return Step::More;
+            }
+            self.depth -= 1;
+        }
+        Step::Done
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lectura
 // ---------------------------------------------------------------------------

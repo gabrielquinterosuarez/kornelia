@@ -25,6 +25,10 @@ use kernel_core::{claims, cores};
 /// pagina, y coincidir con la constante `TRAMP` del ensamblador de abajo.
 pub const TRAMPOLINE: u64 = 0x8000;
 
+/// Cuanto ocupa: una pagina de codigo y otra para la copia de la raiz de las
+/// tablas de paginas.
+pub const TRAMPOLINE_BYTES: u64 = 2 * 4096;
+
 /// 16 KiB de pila para cada nucleo.
 const STACK_SIZE: usize = 16 * 1024;
 
@@ -74,9 +78,11 @@ ap32:
     movw %ax, %es
     movw %ax, %ss
 
-    // PAE, que el modo de 64 bits exige.
+    // PAE, que el modo de 64 bits exige, y cuantos niveles tienen las tablas:
+    // tiene que coincidir con el nucleo de arranque, que es de quien son.
     movl %cr4, %eax
     orl  $(1 << 5), %eax
+    orl  TRAMP + (params - ap16) + 32, %eax
     movl %eax, %cr4
 
     // Las mismas tablas de paginas que usa el nucleo de arranque.
@@ -103,7 +109,8 @@ ap64:
     movq 8(%rax), %rsp
     movq 24(%rax), %rdi        // la ranura, primer argumento
     movq 16(%rax), %rax        // adonde saltar
-    jmp  *%rax
+    call *%rax                 // `call` y no `jmp`: deja la pila como la espera la ABI
+    ud2
 
 // Tres escalones, tres descriptores: 32 bits de codigo, 32 de datos, 64 de
 // codigo. El de datos sirve para los dos modos.
@@ -119,10 +126,11 @@ gdt_desc:
     .word gdt_end - gdt - 1
     .long TRAMP + (gdt - ap16)
 
-// cr3, pila, entrada y ranura. Los escribe el nucleo de arranque despues de
-// copiar el trampolin.
+// cr3, pila, entrada, ranura, y que agregarle a CR4. Los escribe el nucleo de
+// arranque despues de copiar el trampolin.
 .balign 8
 params:
+    .quad 0
     .quad 0
     .quad 0
     .quad 0
@@ -145,13 +153,18 @@ extern "C" {
 unsafe fn params() -> *mut u64 {
     let start_at = core::ptr::addr_of!(AP_TRAMPOLINE_START) as u64;
     let end = core::ptr::addr_of!(AP_TRAMPOLINE_END) as u64;
-    // `params` son los ultimos 32 bytes del blob.
-    (TRAMPOLINE + (end - start_at) - 32) as *mut u64
+    // `params` son los ultimos 40 bytes del blob.
+    (TRAMPOLINE + (end - start_at) - 40) as *mut u64
 }
 
 /// Lo primero que corre un nucleo nuevo, ya en 64 bits y con todo puesto.
 #[no_mangle]
 extern "sysv64" fn ap_main(slot: u64) -> ! {
+    // Las tablas de verdad: hasta aca corria con una copia de la raiz, que es lo
+    // unico que se puede alcanzar desde 32 bits. Y los mismos permisos que el
+    // nucleo de arranque.
+    unsafe { crate::paging::join() };
+
     // Su propia tabla de excepciones y su GDT: hasta aca corria con las del
     // trampolin, que no tienen ni TSS ni handlers.
     unsafe {
@@ -162,16 +175,15 @@ extern "sysv64" fn ap_main(slot: u64) -> ! {
     // permite dormir sin quedarse sordo.
     let ready = unsafe { crate::irq::prepare_worker() }.is_ok();
 
-    cores::arrived(slot as usize, this_core());
-
     if !ready {
-        // Sin despertador no puede recibir trabajo, y girar seria quemar el
-        // nucleo. Se queda quieto, que es lo que hacia antes de que hubiera
-        // forma de mandarle nada.
+        // Sin despertador no puede recibir trabajo. **No avisa que llego**: antes
+        // si, y el kernel informaba listo a un nucleo que no iba a atender nunca.
         loop {
             unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
         }
     }
+
+    cores::arrived(slot as usize, this_core());
 
     // Y a esperar trabajo de verdad: duerme hasta que el nucleo del protocolo
     // le deje algo en el buzon y lo despierte.
@@ -192,8 +204,6 @@ pub fn this_core() -> u64 {
 const ICR_LOW: u64 = 0x300;
 /// La parte de arriba, donde va a quien se le manda.
 const ICR_HIGH: u64 = 0x310;
-/// Registro de interrupcion espuria: su bit 8 prende el APIC.
-const SVR: u64 = 0xF0;
 /// Bit 12 del ICR: todavia no se entrego lo anterior.
 const TAKEN: u32 = 1 << 12;
 
@@ -214,9 +224,22 @@ unsafe fn wait_for_delivery(base: u64) {
     }
 }
 
-/// Una espera a ojo. Todavia no hay reloj: se cuenta en vueltas.
-fn delay(rounds: u64) {
-    for _ in 0..rounds {
+/// Espera esos microsegundos.
+///
+/// Con el reloj de la maquina, que para cuando se arranca un nucleo ya esta.
+/// Contar vueltas hacia que reclamar uno tardara segundos en una maquina lenta —
+/// con el cable sin atender mientras tanto— y podia quedarse corto en una rapida.
+/// Sin reloj no hay otra que contar.
+fn delay(us: u64) {
+    let hz = crate::clock::hz();
+    if hz == 0 {
+        for _ in 0..us * 1000 {
+            core::hint::spin_loop();
+        }
+        return;
+    }
+    let until = crate::clock::ticks() + hz / 1_000_000 * us;
+    while crate::clock::ticks() < until {
         core::hint::spin_loop();
     }
 }
@@ -233,7 +256,7 @@ unsafe fn init_sipi(base: u64, apic_id: u64, vector: u8) {
     apic_write(base, ICR_HIGH, target);
     apic_write(base, ICR_LOW, 0x0000_4500);
     wait_for_delivery(base);
-    delay(10_000_000);
+    delay(10_000); // lo que pide Intel: diez milisegundos
 
     // SIPI: le dice en que pagina arrancar. Se manda dos veces porque asi lo
     // pide Intel — la primera se puede perder si el nucleo todavia estaba
@@ -242,7 +265,7 @@ unsafe fn init_sipi(base: u64, apic_id: u64, vector: u8) {
         apic_write(base, ICR_HIGH, target);
         apic_write(base, ICR_LOW, 0x0000_4600 | vector as u32);
         wait_for_delivery(base);
-        delay(1_000_000);
+        delay(200);
     }
 }
 
@@ -258,12 +281,17 @@ pub unsafe fn start(hw: &Hardware, id: u64, slot: usize) -> Result<(), cores::Er
     if slot >= cores::MAX {
         return Err(cores::Error::TableFull);
     }
+    // El destino va en ocho bits, y el ultimo quiere decir "todos". Un numero
+    // mas grande, recortado, es el de otro nucleo — y arrancarlo es resetearlo.
+    if id >= 0xFF {
+        return Err(cores::Error::NotSupported);
+    }
 
     // El trampolin va a una direccion fija y baja. Si el agente reclamo
     // justo esa pagina, se avisa en vez de pisarsela — y se avisa **que fue
     // eso**, no que la maquina no sepa arrancar nucleos: son dos problemas que
     // se resuelven distinto, y confundirlos manda a buscar donde no es.
-    let end = TRAMPOLINE + 4096;
+    let end = TRAMPOLINE + TRAMPOLINE_BYTES;
     if claims::all().any(|c| TRAMPOLINE < c.end() && end > c.start) {
         return Err(cores::Error::TrampolineTaken);
     }
@@ -274,8 +302,12 @@ pub unsafe fn start(hw: &Hardware, id: u64, slot: usize) -> Result<(), cores::Er
 
     // Los parametros: las mismas tablas de paginas que este nucleo, una pila
     // propia, adonde saltar, y cual es su ranura.
-    let cr3: u64;
-    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    //
+    // La raiz va **copiada** al lado del trampolin. El nucleo nuevo la carga
+    // desde 32 bits, y con una maquina de mas de 4 GiB el firmware puede haber
+    // puesto al kernel donde ese registro no llega.
+    let cr3 = TRAMPOLINE + 4096;
+    core::ptr::copy_nonoverlapping(crate::paging::root() as *const u8, cr3 as *mut u8, 4096);
 
     let stack = core::ptr::addr_of!(STACKS) as u64 + ((slot + 1) * STACK_SIZE) as u64;
 
@@ -284,10 +316,7 @@ pub unsafe fn start(hw: &Hardware, id: u64, slot: usize) -> Result<(), cores::Er
     p.add(1).write(stack);
     p.add(2).write(ap_main as *const () as u64);
     p.add(3).write(slot as u64);
-
-    // Prender el APIC por si el firmware lo dejo apagado.
-    let svr = apic_read(apic.address, SVR);
-    apic_write(apic.address, SVR, svr | (1 << 8));
+    p.add(4).write(crate::paging::levels_bit());
 
     init_sipi(apic.address, id, (TRAMPOLINE >> 12) as u8);
     Ok(())

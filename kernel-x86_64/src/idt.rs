@@ -48,7 +48,7 @@ pub struct Frame {
     r14: u64,
     r15: u64,
     // Lo que agrega el stub para identificar la excepcion.
-    vector: u64,
+    pub vector: u64,
     error: u64,
     // Y lo que apila el CPU solo.
     rip: u64,
@@ -121,7 +121,25 @@ STUB_WITH 29
 STUB_WITH 30
 STUB_WITHOUT 31
 
+// Las dos interrupciones que **cortan** lo que esta corriendo: el despertador y
+// el plazo. Pasan por aca, y no por un camino corto como las demas, porque tienen
+// que poder contar con que registros quedo el codigo que cortan.
+.globl irq_wake_stub
+irq_wake_stub:
+    push 0
+    push 0x41
+    jmp fault_common
+
+.globl irq_deadline_stub
+irq_deadline_stub:
+    push 0
+    push 0x42
+    jmp fault_common
+
 fault_common:
+"#,
+    crate::percpu::entering!(),
+    r#"
     // Los registros, tal cual estaban cuando fallo.
     push r15
     push r14
@@ -187,6 +205,12 @@ extern "C" {
 /// Lo que llama el stub. Corre con los registros ya a salvo.
 #[no_mangle]
 extern "sysv64" fn fault_rust(m: &mut Frame) {
+    // No es una excepcion del CPU: es una de las dos que cortan.
+    if m.vector >= EXCEPTIONS as u64 {
+        crate::irq::cut(m);
+        return;
+    }
+
     // El segundo escalon para cortar un nucleo colgado.
     //
     // El vector 2 es el NMI, y **`cli` no lo puede tapar** — de ahi el nombre.
@@ -197,10 +221,18 @@ extern "sysv64" fn fault_rust(m: &mut Frame) {
     //
     // Va antes de armar el `Fault` a proposito: si se anotara, `exec` lo leeria
     // como si el codigo del agente hubiera fallado.
-    if m.vector == 2 && crate::percpu::armed() != 0 {
+    //
+    // Y puede llegar tarde, cuando el trabajo ya termino. Ahi no hay nada que
+    // cortar y tampoco fallo nada: se vuelve. Antes caia en el reporte de fault
+    // y detenia un nucleo sano. Uno que **nadie mando** si sigue de largo: es el
+    // hardware avisando que algo se rompio.
+    if m.vector == 2 {
         let slot = crate::percpu::slot();
-        if kernel_core::work::take_cancel(slot) {
-            divert(m);
+        if kernel_core::work::take_stop(slot) {
+            if crate::percpu::armed() != 0 && kernel_core::work::take_cancel(slot) {
+                save_cut(m);
+                divert(m);
+            }
             return;
         }
     }
@@ -223,10 +255,7 @@ extern "sysv64" fn fault_rust(m: &mut Frame) {
 
     let regs = unsafe {
         let v = &mut (*core::ptr::addr_of_mut!(VALUES))[slot];
-        *v = [
-            m.rax, m.rbx, m.rcx, m.rdx, m.rsi, m.rdi, m.rbp, m.rsp, m.r8, m.r9, m.r10, m.r11,
-            m.r12, m.r13, m.r14, m.r15, m.rip, m.rflags,
-        ];
+        *v = values(m);
         &(*core::ptr::addr_of!(VALUES))[slot]
     };
 
@@ -271,8 +300,13 @@ extern "sysv64" fn fault_rust(m: &mut Frame) {
 ///
 /// Lo usan las dos cosas que sacan a un nucleo de donde estaba —un fault y un
 /// corte pedido desde afuera— porque el camino de vuelta es el mismo.
-fn divert(m: &mut Frame) {
+pub fn divert(m: &mut Frame) {
     m.rip = crate::percpu::return_point();
+    // Y con las banderas del kernel. Las que habia las puso el agente, y
+    // volver con ellas era seguir en paso a paso —un fault por instruccion, para
+    // siempre— o con la de tarea anidada, que rompe el proximo `iretq`. Lo unico
+    // que se respeta es si los timbres estaban abiertos.
+    m.rflags = (m.rflags & (1 << 9)) | 2;
     // Los dos bits de abajo de CS son el anillo desde el que se entro. Si el
     // codigo venia de anillo 3 (D27), reescribir solo RIP no alcanza: el
     // `iretq` volveria **a anillo 3** con una direccion del kernel, que no es
@@ -286,6 +320,24 @@ fn divert(m: &mut Frame) {
         m.ss = crate::gdt::DATA as u64;
         m.rsp = crate::percpu::kernel_stack();
     }
+}
+
+/// Deja en el bloque los registros con los que quedo lo que se esta cortando, en
+/// el orden de `REGISTERS`.
+///
+/// Sin esto, un `exec` cortado contestaba con los registros con los que habia
+/// **empezado**, como si fueran los del final.
+pub fn save_cut(m: &Frame) {
+    // SAFETY: es el bloque de este nucleo, y quien lo lee es el `exec` que
+    // recien va a seguir cuando esto vuelva.
+    unsafe { (*crate::percpu::block(crate::percpu::slot())).regs = values(m) };
+}
+
+fn values(m: &Frame) -> [u64; REGISTERS.len()] {
+    [
+        m.rax, m.rbx, m.rcx, m.rdx, m.rsi, m.rdi, m.rbp, m.rsp, m.r8, m.r9, m.r10, m.r11, m.r12,
+        m.r13, m.r14, m.r15, m.rip, m.rflags,
+    ]
 }
 
 fn translate(vector: u64) -> Cause {

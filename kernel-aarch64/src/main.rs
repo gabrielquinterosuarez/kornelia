@@ -107,7 +107,11 @@ impl Platform for AArch64 {
         bytes: u64,
         user: bool,
     ) -> Result<(), &'static str> {
-        paging::set_user_access(&self.machine, start, bytes, user)
+        paging::set_user_access(start, bytes, user)
+    }
+
+    unsafe fn uninstall_irq(&mut self, interrupt: u32, _slot: usize) {
+        irq::uninstall_agent(interrupt);
     }
 
     fn set_interrupts(&mut self, on: bool) {
@@ -192,10 +196,10 @@ impl Platform for AArch64 {
         bytes: u64,
         allow: bool,
     ) -> Result<(), &'static str> {
-        let Some(unit) = hw.iommu else {
+        if hw.iommu.is_none() {
             return Err("this machine does not report an IOMMU");
-        };
-        smmu::set_access(&unit, device, start, bytes, allow)
+        }
+        smmu::set_access(device, start, bytes, allow)
     }
 
     fn wake_core(&mut self, id: u64) {
@@ -270,6 +274,9 @@ impl core::fmt::Write for SerialText {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for b in s.as_bytes() {
             uart::write_byte(*b);
+            // Y a la pantalla: en una maquina sin puerto serie es lo unico que
+            // hay, y esto es lo ultimo que el kernel va a decir.
+            kernel_core::screen::put(*b);
         }
         Ok(())
     }
@@ -281,6 +288,13 @@ pub extern "efiapi" fn efi_main(image: *mut c_void, systab: *mut c_void) -> usiz
     // La única ventana para preguntarle al firmware, y se cierra sola (D25).
     // Al volver de acá la máquina es nuestra y los Boot Services ya no existen.
     let machine = unsafe { boot_uefi::take_machine(image, systab.cast()) };
+
+    // Dónde está el cable, antes de decir nada. SAFETY: las tablas las dio el
+    // firmware y su mapa sigue puesto.
+    let hw = unsafe { kernel_core::tables::describe(&machine.tables) };
+    if let Some(serial) = hw.serial.filter(|s| s.pl011) {
+        unsafe { uart::move_to(serial.address) };
+    }
 
     // Ya no queda nada por pedirle al firmware, asi que se abandona su pila.
     unsafe {
@@ -309,6 +323,12 @@ pub fn platform() -> impl Platform {
 
 /// Corre ya sobre la pila propia del kernel.
 extern "C" fn boot_core() -> ! {
+    // Con los timbres cerrados hasta que haya quien los atienda: el firmware los
+    // deja como quiere. Y en el nivel para el que esta escrito el kernel.
+    unsafe {
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+        paging::leave_hypervisor_level(&*core::ptr::addr_of!(MACHINE));
+    }
     kernel_core::main(&mut platform())
 }
 
@@ -340,7 +360,11 @@ unsafe fn jump_to_own_stack() -> ! {
 
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    // Se cuenta y se para. Un panic del kernel es un bug, y detenerse callado es
+    // dejar al que mira sin nada con que encontrarlo.
+    use core::fmt::Write;
+    let _ = write!(SerialText, "\r\nkernel panic: {info}\r\n");
     loop {
         unsafe { core::arch::asm!("msr daifset, #0xf; wfi", options(nomem, nostack)) }
     }

@@ -127,8 +127,14 @@ exec_trampoline:
     mov r13, gs:[136]
     mov r14, gs:[144]
     mov r15, gs:[152]
+    // Hasta aca, con los timbres cerrados: un corte pedido recien entra cuando
+    // ya hay a donde desviar. `sti` los abre **despues** de la instruccion que
+    // sigue, asi que no queda hueco entre abrirlos y estar corriendo.
+    sti
     call qword ptr gs:[184]
-
+"#,
+    crate::percpu::entering!(),
+    r#"
     // Volvio solo. El punto de recuperacion sigue armado mientras se toma la
     // foto: `pushfq` de mas abajo tambien apila, y si la pila del agente quedo
     // rota eso falla y se captura como cualquier otro fault.
@@ -156,6 +162,10 @@ exec_trampoline:
 
     // Recien ahora se vuelve a la pila del kernel y se desarma.
     mov rsp, gs:[16]
+    // Y a las banderas del kernel: las que dejo el agente pueden traer prendido
+    // cualquier cosa, como el paso a paso o la de tarea anidada.
+    push 2
+    popfq
     mov qword ptr gs:[0], 0
     xor eax, eax
     jmp exec_exit
@@ -204,6 +214,9 @@ exec_supervised:
 // volvio solo. La pila de la ventanilla se abandona, que no cuesta nada — el
 // CPU la vuelve a tomar desde arriba la proxima vez.
 exec_window:
+"#,
+    crate::percpu::entering!(),
+    r#"
     // Sin `exec` en curso no hay a donde volver. Puede pasar: un handler del
     // agente corre privilegiado (D27) y podria ejecutar esto. Se vuelve como si
     // nada en vez de saltar a una pila vieja.
@@ -251,21 +264,35 @@ exec_window:
 //
 // Los cuatro argumentos ya vienen donde la ABI de este target los pone (rcx,
 // rdx, r8, r9), asi que no hay que moverlos. Lo unico que hay que cuidar es no
-// pisarle al agente los registros que la ABI deja en manos del que llama.
+// pisarle al agente los registros que la ABI deja en manos del que llama —
+// incluidos esos cuatro, que volvian con lo que el kernel hubiera dejado.
 exec_service:
+"#,
+    crate::percpu::entering!(),
+    r#"
     push rax
+    push rcx
+    push rdx
+    push r8
+    push r9
     push r10
     push r11
     // La ABI de este target (UEFI, o sea la de Windows) exige 32 bytes de pila
-    // vacia antes de la llamada. Sin eso, la funcion escribe donde no debe.
-    sub rsp, 40
+    // vacia antes de la llamada. Sin eso, la funcion escribe donde no debe. Y la
+    // pila tiene que quedar alineada a 16: el marco son 40 y los siete de arriba
+    // 56, asi que con 32 cierra.
+    sub rsp, 32
     call exec_service_rust
-    add rsp, 40
+    add rsp, 32
     // El resultado queda en rax, pero rax se restaura abajo: se guarda en el
     // lugar de la pila donde estaba el rax viejo, asi el agente lo recibe.
-    mov [rsp + 16], rax
+    mov [rsp + 48], rax
     pop r11
     pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
     pop rax
     iretq
 
@@ -400,9 +427,29 @@ pub unsafe fn run(
         core::ptr::addr_of!(AGENT_STACKS) as u64 + ((slot + 1) * STACK_SIZE) as u64
     };
 
-    // Un pedido de corte que quedo de antes no vale para este trabajo: se
-    // limpia al empezar, o el primer `exec` nuevo se cortaria solo.
-    kernel_core::work::clear_cancel(slot);
+    // Un nucleo reclamado empieza cada trabajo olvidando lo que recordaba de las
+    // tablas de paginas: los permisos los cambia el nucleo del protocolo, y en
+    // x86 eso no le llega solo a los demas.
+    if slot != crate::percpu::BOOT_SLOT {
+        crate::paging::forget_translations();
+    }
+
+    // Con los timbres cerrados hasta el salto. Un corte que llega antes de que
+    // haya a donde desviar no encuentra que cortar; asi queda esperando y entra
+    // con el codigo ya corriendo. Y el que llego **antes** de cerrarlos dejo su
+    // marca, que se mira ahora.
+    core::arch::asm!("cli", options(nomem, nostack));
+    if kernel_core::work::cancelled_before_start(slot) {
+        return Outcome {
+            faulted: false,
+            cancelled: true,
+            regs: core::slice::from_raw_parts(
+                core::ptr::addr_of!((*block).regs) as *const u64,
+                18,
+            ),
+            fault: None,
+        };
+    }
 
     let diverted = exec_trampoline(entry, supervised as u64) != 0;
 
@@ -414,8 +461,8 @@ pub unsafe fn run(
         Outcome {
             faulted: false,
             cancelled: true,
-            // Los registros del momento en que se lo corto. No hay fault, asi
-            // que no hay un juego mejor que este.
+            // Los registros del momento en que se lo corto: los dejo el que lo
+            // corto, del marco de la interrupcion.
             regs: core::slice::from_raw_parts(
                 core::ptr::addr_of!((*block).regs) as *const u64,
                 18,

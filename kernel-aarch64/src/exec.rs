@@ -115,22 +115,22 @@ exec_trampoline:
     ldr  x20,      [x30, #(20 * 8)]
     mrs  x30, tpidr_el1
     ldr  x30, [x30, #312]             // entry
+    // Hasta aca, con los timbres cerrados: un corte pedido recien entra cuando
+    // ya hay a donde desviar.
+    msr  daifclr, #2
     blr  x30
 
-    // Volvio solo. El bloque se relee de tpidr_el1 en vez de confiar en x20:
-    // x20 lo cargo el agente con lo que pidio, y despues de correr su codigo
-    // vale lo que el haya dejado.
-    mrs  x20, tpidr_el1
-
-    // Se fotografian los registros; nada de esto usa la pila.
-    add  x10, x20, #32                // donde arranca regs
+    // Volvio solo. Se fotografian los registros, y hace falta uno libre para
+    // saber donde: se aparta x10 en un registro del sistema que es para esto.
+    // Nada usa la pila, que es la del agente y puede estar rota.
+    msr  tpidrro_el0, x10
+    mrs  x10, tpidr_el1
+    add  x10, x10, #32                // donde arranca regs
     stp  x0,  x1,  [x10, #(0 * 8)]
     stp  x2,  x3,  [x10, #(2 * 8)]
     stp  x4,  x5,  [x10, #(4 * 8)]
     stp  x6,  x7,  [x10, #(6 * 8)]
     stp  x8,  x9,  [x10, #(8 * 8)]
-    // x10 es el puntero y x20 el bloque: se guarda cero en vez de mentir.
-    str  xzr,      [x10, #(10 * 8)]
     stp  x11, x12, [x10, #(11 * 8)]
     stp  x13, x14, [x10, #(13 * 8)]
     stp  x15, x16, [x10, #(15 * 8)]
@@ -141,6 +141,9 @@ exec_trampoline:
     stp  x25, x26, [x10, #(25 * 8)]
     stp  x27, x28, [x10, #(27 * 8)]
     stp  x29, x30, [x10, #(29 * 8)]
+    mrs  x9,  tpidrro_el0
+    str  x9,       [x10, #(10 * 8)]
+    msr  tpidrro_el0, xzr
     mov  x9,  sp
     str  x9,       [x10, #(31 * 8)]   // el sp del agente, que es SP_EL0
     // Ya volvio: no hay un "donde estaba ejecutando" que informar.
@@ -149,8 +152,10 @@ exec_trampoline:
     str  x9,       [x10, #(33 * 8)]   // pstate
 
     // Recien ahora se vuelve a la pila del kernel y se desarma.
+    msr  daifset, #2
     msr  spsel, #1
-    str  xzr, [x20, #0]
+    mrs  x9,  tpidr_el1
+    str  xzr, [x9, #0]
 
     mov  x0,  #0
     b    exec_exit
@@ -160,12 +165,15 @@ exec_supervised:
     // hardware donde seguir, con que estado, y se hace `eret` (D27).
     msr  elr_el1, x0
     // El estado: el modo va en los cuatro bits de abajo, y 0b0000 es EL0 con
-    // SP_EL0 — que es la pila que se acaba de poner. El resto se toma del DAIF
-    // de ahora, o sea las mismas mascaras con las que corre el kernel en este
-    // momento: como `exec` se llama con los timbres abiertos (D29), el agente
-    // arranca con las interrupciones abiertas y **sin poder cerrarlas**, que es
-    // el punto de todo esto.
+    // SP_EL0 — que es la pila que se acaba de poner. Las mascaras son las del
+    // kernel, salvo la de los timbres: el agente arranca con las interrupciones
+    // **abiertas y sin poder cerrarlas** (D29).
+    //
+    // Se abren aca, en el estado al que se vuelve, y no antes: los dos registros
+    // que usa el `eret` son unicos, y una interrupcion entre escribirlos y usarlos
+    // los pisaba. El codigo del agente no llegaba a correr.
     mrs  x9,  daif
+    bic  x9,  x9, #(1 << 7)
     msr  spsr_el1, x9
 
     // Y los registros que pidio el agente, recien ahora: ELR_EL1 ya tiene la
@@ -213,7 +221,33 @@ exec_service:
     stp x5,  x6,  [sp, #-16]!
     stp x3,  x4,  [sp, #-16]!
     stp x1,  x2,  [sp, #-16]!
+    // A donde y como se vuelve. Son registros unicos, y atender el pedido puede
+    // pisarlos: un acceso rechazado, una interrupcion mientras se espera a otro
+    // nucleo. Y los anchos, que el kernel usa y el agente tambien.
+    sub  sp,  sp, #(4 * 8 + 33 * 16)
+    stp  x0,  x1,  [sp]
+    stp  x2,  x3,  [sp, #16]
+"#,
+    crate::percpu::save_wide!("4 * 8"),
+    r#"
+    ldp  x0,  x1,  [sp]
+    ldp  x2,  x3,  [sp, #16]
+    mrs  x9,  elr_el1
+    mrs  x10, spsr_el1
+    stp  x9,  x10, [sp]
+    mrs  x9,  sp_el0
+    str  x9,       [sp, #16]
     bl   exec_service_rust
+    str  x0,       [sp, #24]
+"#,
+    crate::percpu::restore_wide!("4 * 8"),
+    r#"
+    ldp  x9,  x10, [sp]
+    msr  elr_el1, x9
+    msr  spsr_el1, x10
+    ldp  x9,  x0,  [sp, #16]
+    msr  sp_el0, x9
+    add  sp,  sp, #(4 * 8 + 33 * 16)
     // x0 queda con el resultado: es lo unico que el agente recibe de vuelta.
     ldp x1,  x2,  [sp], #16
     ldp x3,  x4,  [sp], #16
@@ -389,16 +423,21 @@ pub unsafe fn run(
         core::ptr::addr_of!(AGENT_STACKS) as u64 + ((slot + 1) * AGENT_STACK_SIZE) as u64
     };
 
-    // Un pedido de corte que quedo de antes no vale para este trabajo: se
-    // limpia al empezar, o el primer `exec` nuevo se cortaria solo.
-    kernel_core::work::clear_cancel(slot);
-
-    let diverted = exec_trampoline(entry, supervised as u64) != 0;
-
     let regs = core::slice::from_raw_parts(
         core::ptr::addr_of!((*block).regs) as *const u64,
         34,
     );
+
+    // Con los timbres cerrados hasta el salto. Un corte que llega antes de que
+    // haya a donde desviar no encuentra que cortar; asi queda esperando y entra
+    // con el codigo ya corriendo. Y el que llego **antes** de cerrarlos dejo su
+    // marca, que se mira ahora.
+    core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+    if kernel_core::work::cancelled_before_start(slot) {
+        return Outcome { faulted: false, cancelled: true, regs, fault: None };
+    }
+
+    let diverted = exec_trampoline(entry, supervised as u64) != 0;
 
     // El desvio es el mismo camino para las dos cosas —un fault y un corte
     // aterrizan en el mismo punto de recuperacion— asi que hay que preguntar

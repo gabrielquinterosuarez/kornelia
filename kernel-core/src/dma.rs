@@ -11,6 +11,13 @@
 //! Es el mismo criterio que el permiso sin privilegio de D27: se anota al darlo
 //! y se saca al soltar.
 
+/// El grano del permiso: lo mas fino que los dos IOMMU saben decir.
+///
+/// Un reclamo que no ocupe paginas enteras comparte la suya con otro, y
+/// permitirle DMA a uno se lo permitiria al vecino sin que nadie lo haya
+/// declarado.
+pub const GRAIN: u64 = 4096;
+
 /// Cuantos permisos se pueden tener a la vez. Cada uno es un par
 /// (aparato, reclamo); un aparato con tres reclamos ocupa tres.
 pub const MAX: usize = 32;
@@ -45,6 +52,17 @@ impl Error {
             Error::TableFull => "grant table full",
         }
     }
+}
+
+/// Si ese aparato ya tiene permiso sobre ese reclamo.
+pub fn allowed(device: u32, handle: u64) -> bool {
+    all().any(|g| g.device == device && g.handle == handle)
+}
+
+/// Si entra un permiso mas. Se pregunta **antes** de tocar el silicio: uno que
+/// el hardware cumple y la tabla no anota no se lo puede sacar nadie.
+pub fn has_room() -> bool {
+    count() < MAX
 }
 
 /// Anota un permiso. Lo llama el verbo **despues** de que el silicio lo acepto:

@@ -109,6 +109,28 @@ pub fn mark_cancelled(slot: usize) {
     }
 }
 
+/// Si alguien pidio cortar el trabajo **antes** de que empezara.
+///
+/// Lo pregunta la arquitectura justo antes de saltar, con los timbres cerrados:
+/// de ahi en mas un pedido nuevo queda pendiente y entra con el codigo ya
+/// corriendo, donde hay a donde desviar. Sin esto, un corte que llegaba en ese
+/// hueco no encontraba nada que cortar y se perdia — y el codigo corria sin
+/// limite, que es lo unico que el plazo tenia que impedir.
+pub fn cancelled_before_start(slot: usize) -> bool {
+    take_cancel(slot) && was_cancelled(slot)
+}
+
+/// A que nucleos se les mando la interrupcion que no se puede tapar.
+static STOP_SENT: [AtomicU64; cores::MAX] = [const { AtomicU64::new(0) }; cores::MAX];
+
+/// Si a esta ranura le mandaron una, y la consume.
+///
+/// Puede llegar cuando el trabajo ya termino. Entonces no hay nada que cortar, y
+/// tampoco es un fault: hay que volver como si nada. Antes detenia al nucleo.
+pub fn take_stop(slot: usize) -> bool {
+    slot < cores::MAX && STOP_SENT[slot].swap(0, Ordering::AcqRel) != 0
+}
+
 /// Deja la ranura sin pedidos de corte pendientes.
 pub fn clear_cancel(slot: usize) {
     if slot < SLOTS {
@@ -213,6 +235,11 @@ pub unsafe fn submit<P: Platform>(p: &mut P, handle: u64, job: Job) -> Result<us
     }
     reserve(slot)?;
 
+    // Un corte que quedo del trabajo anterior no vale para este. Se limpia aca,
+    // **antes** de que el otro nucleo vea el pedido: limpiarlo al empezar a
+    // correr borraba tambien los que habian llegado en el medio.
+    clear_cancel(slot);
+
     (*core::ptr::addr_of_mut!(JOBS))[slot] = job;
     // `Release`: el pedido tiene que estar escrito **antes** de que el otro
     // nucleo pueda ver que hay algo. Sin esto, en aarch64 podria ver el estado
@@ -300,14 +327,11 @@ pub unsafe fn run_on<P: Platform>(
         // nucleo del protocolo — lo que cambia es que aca el corte viaja por el
         // timbre en vez de por el reloj local.
         if unsafe { cancel(p, slot) } {
-            // Se dejo cortar: la respuesta es un `exec` cortado, no un nucleo
-            // perdido. El nucleo sigue sirviendo.
-            mark_cancelled(slot);
-            STATE[slot].store(ANSWERED, Ordering::Release);
-            let mut a = answer_of(slot);
-            a.cancelled = true;
-            a.faulted = false;
-            return Ok(a);
+            // El nucleo sigue sirviendo, y **la respuesta es la que dejo el**:
+            // si se dejo cortar, dice que lo cortaron; si justo termino solo, lo
+            // que dice es eso. Escribirle "cortado" encima informaba algo que no
+            // paso, y `describe` decia otra cosa.
+            return Ok(answer_of(slot));
         }
         // No se dejo cortar. Ahi si esta perdido, y no se limpia el buzon: el
         // nucleo podria despertarse tarde y escribir una respuesta encima.
@@ -400,7 +424,9 @@ pub unsafe fn cancel<P: Platform>(p: &mut P, slot: usize) -> bool {
 
     // Segundo escalon. Donde no exista, `stop_core` dice que no en vez de
     // prometer un corte que no llega, y no tiene sentido volver a esperar.
+    STOP_SENT[slot].store(1, Ordering::Release);
     if !p.stop_core(id) {
+        STOP_SENT[slot].store(0, Ordering::Release);
         return false;
     }
     wait_until_quiet(p, slot)
@@ -441,5 +467,6 @@ pub fn is_busy(slot: usize) -> bool {
     if slot >= cores::MAX {
         return false;
     }
-    matches!(STATE[slot].load(Ordering::Relaxed), PENDING | RUNNING)
+    // `Acquire`: el que ve que termino va a leer la respuesta.
+    matches!(STATE[slot].load(Ordering::Acquire), PENDING | RUNNING)
 }

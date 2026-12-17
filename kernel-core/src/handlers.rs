@@ -30,6 +30,8 @@
 //! sabe entregar una interrupcion a un nivel sin privilegio, asi que D27 no los
 //! cubre y eso esta anotado en D27 mismo.
 
+use crate::fault::Cause;
+
 /// Cuantos handlers puede tener instalados el agente a la vez.
 ///
 /// El numero es chico a proposito: cada uno necesita una ranura reservada en la
@@ -56,6 +58,13 @@ pub struct Handler {
     /// que el aparato se digne a hablar. Se publica con la misma forma que el
     /// timbre del buzon: una lista de escrituras, sin nombrar el controlador.
     pub trigger: crate::channel::Doorbell,
+    /// Si su codigo fallo: por que, y donde. Desde ese momento no se lo llama
+    /// mas y su interrupcion queda callada, hasta que se suelte su memoria.
+    ///
+    /// Un handler corre con privilegio, asi que su fault llegaba al mismo lugar
+    /// que uno del kernel y detenia la maquina. Ahora es un dato, como el de
+    /// cualquier otro codigo del agente (P5).
+    pub fault: Option<(Cause, u64)>,
 }
 
 /// Por que no se pudo instalar.
@@ -106,11 +115,33 @@ pub fn reserve(interrupt: u32, entry: u64, raw: bool) -> Result<usize, Error> {
         raw,
         count: 0,
         trigger: crate::channel::Doorbell::blank(),
+        fault: None,
     });
     Ok(slot)
 }
 
-/// Suelta una ranura, si la instalacion no salio.
+/// Anota que el codigo de esa ranura fallo.
+pub fn failed(slot: usize, cause: Cause, pc: u64) {
+    if slot < MAX {
+        unsafe {
+            if let Some(h) = &mut (*core::ptr::addr_of_mut!(TABLE))[slot] {
+                h.fault = Some((cause, pc));
+            }
+        }
+    }
+}
+
+/// La ranura de algun handler cuyo codigo viva en ese rango.
+///
+/// La usa `release`: memoria que se devuelve con un handler adentro es un salto
+/// con privilegio a lo que el proximo dueno ponga ahi.
+pub fn living_in(start: u64, end: u64) -> Option<usize> {
+    let t = unsafe { &*core::ptr::addr_of!(TABLE) };
+    t.iter().position(|h| h.is_some_and(|x| start <= x.entry && x.entry < end))
+}
+
+/// Suelta una ranura: porque la instalacion no salio, o porque se devolvio la
+/// memoria donde vive el codigo.
 pub fn release_slot(slot: usize) {
     if slot < MAX {
         unsafe { (*core::ptr::addr_of_mut!(TABLE))[slot] = None }

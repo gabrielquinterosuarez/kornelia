@@ -29,6 +29,8 @@ pub struct Machine {
     /// kernel supone **no es una persona** (P3): un driver de teclado seria
     /// trabajo grande para servir a alguien que no esta.
     pub screen: Option<Screen>,
+    /// Regiones que el firmware informo y no entraron en el mapa.
+    pub dropped_regions: usize,
 }
 
 /// El blob que el entorno de arranque trajo del disco (D18).
@@ -111,6 +113,7 @@ impl Machine {
             failure: Some(reason),
             blob: Blob::Absent,
             screen: None,
+            dropped_regions: 0,
         }
     }
 

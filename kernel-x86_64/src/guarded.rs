@@ -116,11 +116,74 @@ guarded_restore:
     pop rcx
     mov gs:[0], rcx
     ret
+
+.globl guarded_call
+// rdi = a donde saltar. Devuelve 0 si volvio, 1 si fallo.
+//
+// El mismo punto de recuperacion, pero alrededor de una llamada: es para los
+// handlers del agente, que corren con privilegio y en medio de cualquier cosa.
+// Como ese codigo puede fallar en cualquier lado, aca si hay que guardar los
+// registros que la convencion le prohibe pisar.
+guarded_call:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rax, gs:[0]
+    push rax
+    mov rax, gs:[8]
+    push rax
+    mov rax, gs:[16]
+    push rax
+
+    lea rax, [rip + guarded_call_recovery]
+    mov gs:[8], rax
+    mov gs:[16], rsp
+    mov qword ptr gs:[0], 1
+
+    // Nueve valores y la direccion de vuelta son 80 bytes: la pila ya esta
+    // alineada a 16 para la llamada.
+    call rdi
+    xor eax, eax
+    jmp guarded_call_restore
+
+guarded_call_recovery:
+    mov rsp, gs:[16]
+    mov eax, 1
+
+guarded_call_restore:
+    cld
+    pop rcx
+    mov gs:[16], rcx
+    pop rcx
+    mov gs:[8], rcx
+    pop rcx
+    mov gs:[0], rcx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
 "#
 );
 
 extern "sysv64" {
     fn guarded_access(addr: u64, width: u64, value: *mut u64, write: u64) -> u64;
+    fn guarded_call(entry: u64) -> u64;
+}
+
+/// Llama a un handler del agente. `false` si su codigo fallo; el detalle queda
+/// donde queda cualquier fault.
+///
+/// # Safety
+///
+/// `entry` tiene que estar mapeada y ser ejecutable con privilegio.
+pub unsafe fn call(entry: u64) -> bool {
+    guarded_call(entry) == 0
 }
 
 /// Lee `width` bytes. `None` si la maquina rechazo el acceso.

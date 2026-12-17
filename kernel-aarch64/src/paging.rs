@@ -39,8 +39,11 @@ const MAX_LEVEL1: usize = 8;
 
 /// Cuantos pedazos de 1 GiB se pueden partir en bloques de 2 MiB.
 ///
-/// Se parten los que tienen kernel o memoria libre adentro: uno o dos.
-const MAX_LEVEL2: usize = 4;
+/// Se parten los que tienen memoria libre adentro, que son **todos los que tienen
+/// RAM**. Con cuatro, una maquina de 8 GiB no podia poner sus tablas. Lo que no
+/// entre queda en bloques de 1 GiB: se puede usar igual, pero no sale de ahi
+/// memoria alcanzable sin privilegio, y si se la pide se contesta que no.
+const MAX_LEVEL2: usize = 64;
 
 #[repr(C, align(4096))]
 struct Table([u64; ENTRIES]);
@@ -65,15 +68,18 @@ const ATTR_NORMAL: u64 = 0 << 2;
 /// Ranura 1 de MAIR: dispositivo.
 const ATTR_DEVICE: u64 = 1 << 2;
 
+/// Que de ahi no se puedan buscar instrucciones, ni con privilegio ni sin el.
+///
+/// Va en todo lo que es dispositivo, y no para proteger a nadie: el procesador
+/// adelanta lecturas buscando que ejecutar, y hay registros que **cambian con
+/// solo leerlos** — el que dice que interrupcion sono, o el que trae el byte del
+/// cable. Sin esto puede comerse uno sin que ningun codigo lo haya pedido.
+const NO_EXECUTE: u64 = 1 << 53 | 1 << 54;
+
 /// El contenido de MAIR_EL1: ranura 0 = 0xFF (normal write-back), ranura 1 =
 /// 0x04 (Device-nGnRE).
 const MAIR: u64 = 0x0000_0000_0000_04FF;
 
-/// Arma las tablas y las carga.
-///
-/// # Safety
-///
-/// Solo despues de `ExitBootServices`, y solo desde EL1.
 /// Extiende el identity map para alcanzar un rango que la maquina no informo.
 ///
 /// Se mapea de a bloques de 1 GiB, igual que el arranque, y como dispositivo:
@@ -110,7 +116,7 @@ pub unsafe fn map_device(start: u64, bytes: u64) -> Result<(), &'static str> {
         if n1[which].0[entry] & 0b11 != 0 {
             continue;
         }
-        n1[which].0[entry] = (gib * paging::GIB) | AF | ATTR_DEVICE | IS_BLOCK;
+        n1[which].0[entry] = (gib * paging::GIB) | AF | ATTR_DEVICE | NO_EXECUTE | IS_BLOCK;
     }
 
     // Sin esto la MMU sigue usando lo que tenia cacheado de la traduccion, que
@@ -127,13 +133,112 @@ pub unsafe fn map_device(start: u64, bytes: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Arma las tablas y las carga.
+///
+/// # Safety
+///
+/// Solo despues de `ExitBootServices`, y solo desde EL1.
 pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
     if exception_level() != 1 {
-        // A EL2 le corresponden otros registros. UEFI en la maquina `virt` sin
-        // virtualizacion entrega en EL1, pero se comprueba en vez de suponerlo.
+        // A EL2 le corresponden otros registros. Al arrancar se baja a EL1; si no
+        // se pudo, se dice.
         return Err("we are not in EL1");
     }
+    let built = build(m)?;
 
+    load_root(built.root, tcr());
+
+    // Se relee para confirmar que el cambio ocurrio. Los bits de arriba de
+    // TTBR0_EL1 llevan el ASID, no direccion.
+    let read_back: u64;
+    core::arch::asm!("mrs {}, ttbr0_el1", out(reg) read_back, options(nomem, nostack));
+    if read_back & 0x0000_FFFF_FFFF_FFFE != built.root {
+        return Err("TTBR0_EL1 did not end up pointing at our tables");
+    }
+    Ok(built)
+}
+
+/// Si el firmware nos dejo en EL2, baja a EL1 con nuestras tablas ya puestas.
+///
+/// EL2 es el nivel de los hipervisores, y muchas placas con UEFI entregan ahi. El
+/// kernel esta escrito para EL1, que tiene **otros** registros para todo: las
+/// tablas de paginas, la de excepciones, el estado al que se vuelve. Corriendo en
+/// EL2 se los escribia sin queja y no pasaba nada, hasta el primer fault.
+///
+/// No se puede bajar con las tablas del firmware: el formato de los permisos es
+/// distinto, y lo que en EL2 es codigo del kernel en EL1 no se puede ejecutar.
+/// Por eso se arman las nuestras antes.
+///
+/// # Safety
+///
+/// Una sola vez, al arrancar, ya en la pila del kernel.
+pub unsafe fn leave_hypervisor_level(m: &Machine) {
+    if exception_level() != 2 {
+        return;
+    }
+    let Ok(built) = build(m) else { return };
+    core::arch::asm!(
+        "dsb sy",
+        // Lo que EL2 le dejaria trabado a EL1: los contadores, los registros
+        // anchos, y los de identificacion, que EL1 lee a traves de estos.
+        "mov  {t}, #(1 << 31)",          // EL1 corre en 64 bits
+        "msr  hcr_el2, {t}",
+        "isb",
+        "mrs  {t}, cnthctl_el2",
+        "orr  {t}, {t}, #3",
+        "msr  cnthctl_el2, {t}",
+        "msr  cntvoff_el2, xzr",
+        "mov  {t}, #0x33ff",
+        "msr  cptr_el2, {t}",
+        "msr  hstr_el2, xzr",
+        "mrs  {t}, midr_el1",
+        "msr  vpidr_el2, {t}",
+        "mrs  {t}, mpidr_el1",
+        "msr  vmpidr_el2, {t}",
+        // El mundo de EL1, entero, antes de entrar.
+        "msr  mair_el1, {mair}",
+        "msr  tcr_el1, {tcr}",
+        "msr  ttbr0_el1, {root}",
+        "mov  {t}, #(3 << 20)",
+        "msr  cpacr_el1, {t}",
+        "msr  sctlr_el1, {sctlr}",
+        "isb",
+        "tlbi alle1",
+        "dsb  sy",
+        "isb",
+        // Y volver de una excepcion que nunca ocurrio, con la misma pila.
+        "mov  {t}, sp",
+        "msr  sp_el1, {t}",
+        "adr  {t}, 2f",
+        "msr  elr_el2, {t}",
+        "mov  {t}, #0x3c5",              // EL1 con su pila, todo enmascarado
+        "msr  spsr_el2, {t}",
+        "eret",
+        "2:",
+        t = out(reg) _,
+        mair = in(reg) MAIR,
+        tcr = in(reg) tcr(),
+        root = in(reg) built.root,
+        sctlr = in(reg) SCTLR_RESERVED | SCTLR_WANTED | 1,
+    );
+}
+
+/// Los bits de SCTLR_EL1 que la arquitectura manda en uno.
+const SCTLR_RESERVED: u64 = 0x30D0_0800;
+/// Y los que el kernel quiere: las dos caches, la comprobacion de pila alineada,
+/// y que el codigo sin privilegio pueda empujar lo que carga hasta donde lo ve el
+/// camino de instrucciones. Un cargador lo necesita: lo que trae del disco llega
+/// como datos.
+const SCTLR_WANTED: u64 = 1 << 2 | 1 << 12 | 1 << 3 | 1 << 4 | 1 << 14 | 1 << 15 | 1 << 26
+    | 1 << 16 | 1 << 18;
+/// Y los que no pueden quedar prendidos. El 9 es el que importa: le deja tapar las
+/// interrupciones al codigo sin privilegio, o sea que D29 dependia de como viniera
+/// del firmware. Los otros cambian el orden de los bytes o prohiben ejecutar lo
+/// que se puede escribir.
+const SCTLR_UNWANTED: u64 = 1 << 9 | 1 << 1 | 1 << 19 | 1 << 24 | 1 << 25;
+
+/// Arma las tablas, sin cargarlas.
+unsafe fn build(m: &Machine) -> Result<Mapping, &'static str> {
     let total = paging::span_gib(m);
     if total == 0 {
         return Err("the memory map is empty");
@@ -158,30 +263,36 @@ pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
             device_gib += 1;
         }
         // Los atributos, sin el permiso: eso se decide aparte.
-        let attr = if device {
-            AF | ATTR_DEVICE
-        } else {
-            AF | SHAREABLE | ATTR_NORMAL
+        let attributes = |device: bool| {
+            if device {
+                AF | ATTR_DEVICE | NO_EXECUTE
+            } else {
+                AF | SHAREABLE | ATTR_NORMAL
+            }
         };
+        let attr = attributes(device);
 
-        if !paging::needs_split(m, gib) {
-            // Nada que distinguir adentro: un bloque de 1 GiB entero, del
-            // kernel — de ahi no salen reclamos.
+        if !paging::needs_split(m, gib) || split_count >= MAX_LEVEL2 {
+            // Nada que distinguir adentro, o no queda con que: un bloque de 1 GiB
+            // entero, del kernel.
             n1[which].0[which_entry] =
                 (gib * paging::GIB) | attr | IS_BLOCK;
             continue;
         }
 
         // Con kernel o con memoria libre adentro: se parte en bloques de 2 MiB.
-        if split_count >= MAX_LEVEL2 {
-            return Err("more chunks contain kernel than can be split");
-        }
         let table = &mut n2[split_count];
         for i in 0..ENTRIES {
             let base = gib * paging::GIB + i as u64 * paging::BLOCK;
             // Arrancan siendo del kernel. El permiso se prende bloque por
             // bloque cuando el agente reclama memoria pidiendolo (D27).
-            table.0[i] = base | attr | IS_BLOCK;
+            //
+            // Y si se cachea se decide **por bloque**. Con la respuesta de todo el
+            // GiB, un solo registro al lado de la RAM la volvia toda dispositivo,
+            // y ahi un acceso desalineado es un fault: el kernel mismo no podia
+            // correr.
+            let device = paging::attr_in(m, base, base + paging::BLOCK) == Attr::Device;
+            table.0[i] = base | attributes(device) | IS_BLOCK;
         }
         n1[which].0[which_entry] = (core::ptr::addr_of!(*table) as u64) | IS_TABLE;
         split_count += 1;
@@ -193,15 +304,6 @@ pub unsafe fn install(m: &Machine) -> Result<Mapping, &'static str> {
     }
 
     let root = core::ptr::addr_of!(*n0) as u64;
-    load_root(root, tcr());
-
-    // Se relee para confirmar que el cambio ocurrio. Los bits de arriba de
-    // TTBR0_EL1 llevan el ASID, no direccion.
-    let read_back: u64;
-    core::arch::asm!("mrs {}, ttbr0_el1", out(reg) read_back, options(nomem, nostack));
-    if read_back & 0x0000_FFFF_FFFF_FFFE != root {
-        return Err("TTBR0_EL1 did not end up pointing at our tables");
-    }
 
     // En aarch64 no hay nada que prender: que una pagina alcanzable desde EL0
     // no sea ejecutable desde EL1 viene en el modelo de permisos.
@@ -225,7 +327,7 @@ fn tcr() -> u64 {
         | (ips << 32)   // IPS
 }
 
-fn exception_level() -> u64 {
+pub fn exception_level() -> u64 {
     let el: u64;
     unsafe { core::arch::asm!("mrs {}, currentel", out(reg) el, options(nomem, nostack)) };
     (el >> 2) & 0b11
@@ -267,13 +369,20 @@ unsafe fn load_root(root: u64, tcr: u64) {
 
         // Y de vuelta: MMU, cache de datos y cache de instrucciones.
         "mrs {t}, sctlr_el1",
+        // El resto se **establece** en vez de heredar lo que dejo el firmware.
+        "bic {t}, {t}, {unwanted}",
+        "orr {t}, {t}, {wanted}",
         "orr {t}, {t}, #1",
-        "orr {t}, {t}, #(1 << 2)",
-        "orr {t}, {t}, #(1 << 12)",
         "msr sctlr_el1, {t}",
+        // Y que el codigo sin privilegio pueda mirar la hora, que es leer un
+        // contador. En x86_64 siempre pudo.
+        "mov {t}, #3",
+        "msr cntkctl_el1, {t}",
         "isb",
 
         t = out(reg) _,
+        wanted = in(reg) SCTLR_WANTED,
+        unwanted = in(reg) SCTLR_UNWANTED,
         mair = in(reg) MAIR,
         tcr = in(reg) tcr,
         root = in(reg) root,
@@ -294,7 +403,6 @@ const AP_USER: u64 = 0b01 << 6;
 ///
 /// El rango tiene que estar alineado a `BLOCK` y caer en pedazos ya partidos.
 pub unsafe fn set_user_access(
-    m: &Machine,
     start: u64,
     bytes: u64,
     user: bool,
@@ -306,17 +414,20 @@ pub unsafe fn set_user_access(
     let n1 = &mut *core::ptr::addr_of_mut!(LEVEL1);
     let n2 = &mut *core::ptr::addr_of_mut!(LEVEL2);
 
-    let mut addr = start;
-    while addr < start + bytes {
-        let gib = addr / paging::GIB;
-        if !paging::needs_split(m, gib) {
-            return Err("that chunk has no fine grain");
-        }
-        let which = (gib / ENTRIES as u64) as usize;
-        let entry = n1[which].0[(gib % ENTRIES as u64) as usize];
+    // Primero que se pueda **todo**, y despues hacerlo: un rango que cruza a un
+    // pedazo sin partir quedaba marcado hasta la mitad.
+    for gib in start / paging::GIB..(start + bytes).div_ceil(paging::GIB) {
+        let entry = n1[(gib / ENTRIES as u64) as usize].0[(gib % ENTRIES as u64) as usize];
         if entry & 0b11 != IS_TABLE {
             return Err("that chunk stayed a whole block");
         }
+    }
+
+    let mut addr = start;
+    while addr < start + bytes {
+        let gib = addr / paging::GIB;
+        let which = (gib / ENTRIES as u64) as usize;
+        let entry = n1[which].0[(gib % ENTRIES as u64) as usize];
         let table_addr = entry & 0x0000_FFFF_FFFF_F000;
 
         let index = ((addr % paging::GIB) / paging::BLOCK) as usize;
@@ -333,9 +444,11 @@ pub unsafe fn set_user_access(
         addr += paging::BLOCK;
     }
 
-    // Lo que el CPU se acuerde de antes ya no vale.
+    // Lo que se acuerden de antes ya no vale, **en todos los nucleos**: el que
+    // corrio ahi sin privilegio tiene el permiso viejo guardado, y sin avisarle
+    // seguia llegando a memoria que ya es de otro.
     core::arch::asm!("dsb ishst", options(nostack));
-    core::arch::asm!("tlbi vmalle1", options(nostack));
+    core::arch::asm!("tlbi vmalle1is", options(nostack));
     core::arch::asm!("dsb ish", options(nostack));
     core::arch::asm!("isb", options(nostack));
     Ok(())

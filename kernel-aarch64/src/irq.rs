@@ -11,25 +11,15 @@
 //!
 //! Las dos direcciones salen de la MADT, que ya leemos.
 //!
-//! # Por que aca no hace falta un handler y en x86 si
-//!
-//! Esta es una diferencia de verdad entre las dos arquitecturas, y sale de como
-//! duerme cada una.
-//!
-//! En x86, `hlt` **solo despierta si las interrupciones estan habilitadas**. Asi
-//! que hay que habilitarlas, y entonces el timbre suena de verdad: hace falta
-//! codigo que lo atienda.
+//! # Como se duerme sin perder un despertador
 //!
 //! En ARM, `wfi` despierta con una interrupcion pendiente **aunque este
-//! enmascarada**. Eso permite dejarla enmascarada siempre: el nucleo duerme, la
-//! interrupcion queda pendiente y lo despierta, y el bucle mismo la reconoce y
-//! vacia la cola. Nadie corre en medio de nadie.
-//!
-//! Y eso importa por una razon que no es estetica: si el que atiende el timbre
-//! vaciara la cola justo despues de que el bucle miro y antes de que se duerma,
-//! el bucle se dormiria con un byte ya guardado y sin nadie que lo despierte.
-//! Enmascarando, ese hueco no existe.
+//! enmascarada**. El bucle del protocolo corre con los timbres cerrados, duerme,
+//! y recien al despertar los abre un instante para que el hardware entre a la
+//! tabla y se atienda lo que haya. Asi no existe el hueco entre "no hay nada" y
+//! "me duermo".
 
+use crate::vectors::Frame;
 use kernel_core::acpi::Hardware;
 
 // --- Distribuidor -----------------------------------------------------------
@@ -84,9 +74,14 @@ const MAILBOX_PRIORITY: u8 = 0x80;
 /// Donde se dispara una interrupcion de nucleo a nucleo.
 const GICD_SGIR: u64 = 0xF00;
 
-/// El numero de interrupcion que no significa nada: el GIC lo devuelve cuando
-/// no habia ninguna de verdad.
-const SPURIOUS: u32 = 1023;
+/// Del 1020 para arriba no son interrupciones: son formas de decir que no hay
+/// ninguna para dar. El 1023 es "nada", y el 1022 "hay una, pero no es para vos".
+const NOT_AN_INTERRUPT: u32 = 1020;
+
+/// Que sabe hacer el distribuidor: cuantas lineas tiene.
+const GICD_TYPER: u64 = 0x004;
+/// Callar una interrupcion.
+const GICD_ICENABLER: u64 = 0x180;
 
 static mut GICD: u64 = 0;
 static mut GICC: u64 = 0;
@@ -102,6 +97,26 @@ unsafe fn write_byte(base: u64, reg: u64, v: u8) {
     core::ptr::write_volatile((base + reg) as *mut u8, v);
 }
 
+/// Con que bit nombra el GIC a cada nucleo, junto con el numero que le da la
+/// maquina.
+///
+/// **No son el mismo numero.** Coinciden en la maquina de prueba; en una con
+/// varios grupos de nucleos el identificador trae el grupo en otros bits, y
+/// avisarle al "nucleo 256" no le avisaba a nadie.
+static mut INTERFACES: [(u64, u8); crate::percpu::SLOTS] = [(0, 0); crate::percpu::SLOTS];
+
+/// Que bit es el de **este** nucleo. Los primeros registros de destino son de
+/// solo lectura y contestan justamente eso.
+unsafe fn my_interface() -> u8 {
+    core::ptr::read_volatile((GICD + GICD_ITARGETSR) as *const u32) as u8
+}
+
+unsafe fn note_interface() {
+    let mask = my_interface();
+    (*core::ptr::addr_of_mut!(INTERFACES))[crate::percpu::slot()] =
+        (crate::smp::this_core(), mask);
+}
+
 /// Programa el timbre del cable serie y lo enciende.
 ///
 /// # Safety
@@ -111,6 +126,13 @@ pub unsafe fn install(hw: &Hardware) -> Result<u8, &'static str> {
     let Some(gic) = hw.interrupts.filter(|i| i.kind == "gic") else {
         return Err("the machine does not report a GIC");
     };
+    // La version 3 se maneja por registros del sistema y no por memoria: es otro
+    // driver. Hablarle como a una 2 no falla, no hace nada — y el kernel se
+    // dormia esperando un timbre que no iba a sonar. Sin timbres el bucle
+    // pregunta, que gasta un nucleo pero contesta.
+    if gic.version >= 3 {
+        return Err("this kernel only drives the GICv2 interface");
+    }
     if gic.cpu_interface == 0 {
         return Err("the machine does not report the GIC core interface");
     }
@@ -124,6 +146,7 @@ pub unsafe fn install(hw: &Hardware) -> Result<u8, &'static str> {
     GICD = gic.address;
     GICC = gic.cpu_interface;
     CABLE = serial.gsi;
+    note_interface();
 
     // Encender el distribuidor y la interfaz de este nucleo.
     write_reg(GICD, GICD_CTLR, 1);
@@ -135,7 +158,7 @@ pub unsafe fn install(hw: &Hardware) -> Result<u8, &'static str> {
     // Prioridad, y a que nucleo va. El byte de destino es una mascara de
     // nucleos: el bit 0 es el primero.
     write_byte(GICD, GICD_IPRIORITYR + n as u64, SERIAL_PRIORITY);
-    write_byte(GICD, GICD_ITARGETSR + n as u64, 1);
+    write_byte(GICD, GICD_ITARGETSR + n as u64, my_interface());
 
     // Habilitarla: un bit por interrupcion, de a 32 por registro.
     write_reg(GICD, GICD_ISENABLER + (n as u64 / 32) * 4, 1 << (n % 32));
@@ -155,7 +178,7 @@ pub unsafe fn install(hw: &Hardware) -> Result<u8, &'static str> {
 /// # Safety
 ///
 /// Solo desde el nucleo que atiende, y sin reentrar.
-pub unsafe fn dispatch() {
+pub unsafe fn dispatch(m: &mut Frame) {
     if GICC == 0 {
         return;
     }
@@ -163,7 +186,7 @@ pub unsafe fn dispatch() {
     loop {
         let which = read_reg(GICC, GICC_IAR);
         let id = which & 0x3FF;
-        if id == SPURIOUS {
+        if id >= NOT_AN_INTERRUPT {
             break;
         }
         if id == SGI_WAKE {
@@ -174,13 +197,17 @@ pub unsafe fn dispatch() {
                 // corre aca. Es el unico momento en que se puede, porque desde
                 // otro nucleo no se puede desviar la ejecucion de este — solo
                 // pedirle que se desvie solo.
-            cancel_if_asked();
+            if crate::percpu::armed() != 0
+                && kernel_core::work::take_cancel(crate::percpu::slot())
+            {
+                cut(m);
+            }
         } else if id == PPI_TIMER {
                 // Vencio el plazo que el agente declaro para su codigo. Se corta
                 // con el mismo desvio que un fault: es la unica forma de
                 // recuperar el nucleo que atiende el protocolo, porque el que
                 // tendria que mirar el reloj es justamente el que se colgo.
-            deadline_expired();
+            deadline_expired(m);
         } else if id == SGI_MAILBOX {
                 // Solo despierta. El trabajo lo hace el bucle.
             kernel_core::channel::rang();
@@ -195,11 +222,25 @@ pub unsafe fn dispatch() {
                 // Un aparato del agente. El prologo y el epilogo que D9 dice
                 // que pone el kernel son, aca, este mismo camino: los registros
                 // ya estan a salvo porque esto es una llamada normal.
+                //
+                // Y con red (P5): su fault llegaba al mismo lugar que uno del
+                // kernel y detenia la maquina. Ahora queda anotado, y a ese
+                // handler no se lo llama mas.
             if let Some(h) = kernel_core::handlers::at(slot) {
                 kernel_core::handlers::served(slot);
-                let f: extern "C" fn() = core::mem::transmute(h.entry);
-                f();
+                if h.fault.is_none() && !crate::guarded::call(h.entry) {
+                    let (cause, pc) = crate::vectors::last()
+                        .map(|f| (f.cause, f.pc))
+                        .unwrap_or((kernel_core::fault::Cause::Unknown, 0));
+                    kernel_core::handlers::failed(slot, cause, pc);
+                    silence(id);
+                }
             }
+        } else {
+                // No es de nadie: quedo prendida de antes, o acaba de perder a
+                // su dueno. Si no se la calla y la linea sigue en alto, vuelve a
+                // entrar apenas se conteste, para siempre.
+            silence(id);
         }
         // "Ya atendi", con el mismo numero que vino.
         write_reg(GICC, GICC_EOIR, which);
@@ -214,16 +255,19 @@ pub unsafe fn dispatch() {
 /// exista.
 ///
 /// Al volver se abre y se cierra la atencion: en esa rendija el hardware salta a
-/// la tabla y atiende lo que estaba esperando. Si no llegara a saltar, la
-/// interrupcion sigue pendiente y el proximo `wfi` vuelve enseguida — asi que el
-/// avance esta garantizado igual.
+/// la tabla y atiende lo que estaba esperando.
 pub fn sleep() {
     unsafe {
         core::arch::asm!(
             "wfi",
             "msr daifclr, #2",
+            // Sin esto no esta garantizado que entre: abrir y cerrar pegados
+            // puede no dejarle lugar.
+            "isb",
             "msr daifset, #2",
-            options(nomem, nostack)
+            // Sin `nomem`: lo que se atendio en el medio deja bytes en el anillo
+            // del cable, y el compilador tiene que volver a mirarlo.
+            options(nostack)
         );
     }
 }
@@ -243,6 +287,7 @@ pub unsafe fn prepare_worker() -> Result<(), &'static str> {
     }
     write_reg(GICC, GICC_PMR, 0xF0);
     write_reg(GICC, GICC_CTLR, 1);
+    note_interface();
 
     // Los SGI son por nucleo, asi que habilitarlo aca es habilitarlo para este.
     write_byte(GICD, GICD_IPRIORITYR + SGI_WAKE as u64, MAILBOX_PRIORITY);
@@ -250,62 +295,55 @@ pub unsafe fn prepare_worker() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Despierta al nucleo que la maquina nombra con ese identificador.
-///
-/// El registro de envio lleva una **mascara** de nucleos destino en los bits
-/// 23-16, no un numero. En la placa `virt` de QEMU el numero de cada nucleo es
-/// su posicion, asi que el bit que le toca es `1 << id`; en una maquina con
-/// varios grupos de nucleos el MPIDR se parte en niveles y esto no alcanzaria.
 /// Vencio el plazo declarado: corta lo que este corriendo en este nucleo.
-fn deadline_expired() {
+fn deadline_expired(m: &mut Frame) {
     // Desarmarlo primero, o vuelve a avisar en cuanto se habiliten los timbres.
     // SAFETY: es el reloj de este nucleo.
     unsafe { set_deadline(None) };
-    if crate::percpu::armed() == 0 {
-        return;
-    }
-    kernel_core::work::mark_cancelled(crate::percpu::slot());
-    divert();
-}
-
-/// Desvia el `eret` al punto de recuperacion, si alguien pidio cortar.
-///
-/// En aarch64 no hace falta el marco de la excepcion: a donde vuelve lo dicen
-/// `ELR_EL1` y `SPSR_EL1`, que son registros del sistema y se escriben directo.
-/// Es el mismo desvio que hace el handler de faults, y por el mismo motivo — con
-/// eso, un bucle del que el codigo del agente no sale se convierte en una
-/// respuesta (P5).
-fn cancel_if_asked() {
     let slot = crate::percpu::slot();
-    // Sin `exec` en curso no hay a donde volver, y desviar seria saltar a
-    // basura.
-    if crate::percpu::armed() == 0 || !kernel_core::work::take_cancel(slot) {
+    if crate::percpu::armed() == 0 {
+        // Vencio antes de que el codigo empezara. Se deja pedido, y `exec` lo
+        // mira justo antes de saltar.
+        kernel_core::work::ask_cancel(slot);
         return;
     }
-    divert();
+    kernel_core::work::mark_cancelled(slot);
+    cut(m);
 }
 
-/// Le cambia el destino al `eret`: en vez de volver al codigo del agente, vuelve
-/// al punto de recuperacion de `exec`.
+/// Saca a este nucleo del codigo del agente, contando con que registros quedo.
 ///
-/// En aarch64 no hace falta el marco de la excepcion: a donde vuelve lo dicen
-/// `ELR_EL1` y `SPSR_EL1`, que son registros del sistema y se escriben directo.
-fn divert() {
-    let target = crate::percpu::return_point();
-    unsafe {
-        let mut spsr: u64;
-        core::arch::asm!("mrs {}, spsr_el1", out(reg) spsr, options(nomem, nostack));
-        // Los cuatro bits de abajo son el modo al que vuelve. Se lleva a
-        // 0b0101 —EL1 con SP_EL1, la pila del kernel— venga de EL0 (el agente
-        // supervisado) o de EL1 sobre SP_EL0, que es como corre el codigo `raw`.
-        spsr = (spsr & !0xF) | 0b0101;
-        core::arch::asm!(
-            "msr spsr_el1, {s}",
-            "msr elr_el1, {t}",
-            s = in(reg) spsr,
-            t = in(reg) target,
-            options(nomem, nostack),
-        );
+/// Es el mismo desvio que hace un fault, y por el mismo motivo: con eso, un bucle
+/// del que el codigo del agente no sale se convierte en una respuesta (P5).
+fn cut(m: &mut Frame) {
+    crate::vectors::save_cut(m);
+    crate::vectors::divert(m);
+}
+
+/// Calla una interrupcion.
+unsafe fn silence(interrupt: u32) {
+    write_reg(GICD, GICD_ICENABLER + (interrupt as u64 / 32) * 4, 1 << (interrupt % 32));
+}
+
+/// Saca el handler de esa interrupcion.
+///
+/// # Safety
+///
+/// Tiene que haber quedado instalada.
+pub unsafe fn uninstall_agent(interrupt: u32) {
+    if GICD != 0 && interrupt < NOT_AN_INTERRUPT {
+        silence(interrupt);
+    }
+}
+
+/// Deja el handler recien subido donde lo ve el camino de instrucciones. Es lo
+/// mismo que hace `exec` con el suyo, y por lo mismo: aca las dos caches no son
+/// coherentes.
+unsafe fn publish_handler(slot: usize) {
+    let Some(h) = kernel_core::handlers::at(slot) else { return };
+    let home = kernel_core::claims::all().find(|c| c.start <= h.entry && h.entry < c.end());
+    if let Some(c) = home {
+        crate::exec::sync_cache(c.start, c.bytes);
     }
 }
 
@@ -336,7 +374,7 @@ pub fn deadline_ready() -> bool {
 
 pub unsafe fn install_deadline() -> Result<(), &'static str> {
     if GICD == 0 {
-        return Err("no hay GIC");
+        return Err("the GIC is not on");
     }
     // Los PPI son por nucleo, asi que habilitarla aca la habilita para este.
     write_byte(GICD, GICD_IPRIORITYR + PPI_TIMER as u64, MAILBOX_PRIORITY);
@@ -369,13 +407,25 @@ pub fn stop(_id: u64) -> bool {
     false
 }
 
+/// Despierta al nucleo que la maquina nombra con ese identificador.
+///
+/// El registro de envio lleva una **mascara** de nucleos destino en los bits
+/// 23-16, no un numero: la que cada uno anoto al prender su interfaz.
 pub fn wake(id: u64) {
     // SAFETY: el GIC lo dejo `install`, y el identity map cubre su MMIO.
     unsafe {
-        if GICD == 0 || id >= 8 {
+        if GICD == 0 {
             return;
         }
-        write_reg(GICD, GICD_SGIR, ((1u32 << id) << 16) | SGI_WAKE);
+        let known = &*core::ptr::addr_of!(INTERFACES);
+        let Some((_, mask)) = known.iter().find(|(i, mask)| *i == id && *mask != 0) else {
+            return;
+        };
+        // Lo que se dejo en el buzon tiene que verse **antes** de que suene. Sin
+        // esto el nucleo puede despertar, no ver nada, y volver a dormirse con el
+        // trabajo puesto.
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        write_reg(GICD, GICD_SGIR, ((*mask as u32) << 16) | SGI_WAKE);
     }
 }
 
@@ -393,8 +443,8 @@ pub unsafe fn install_doorbell() -> Result<kernel_core::channel::Doorbell, &'sta
     write_reg(GICD, GICD_ISENABLER, 1 << SGI_MAILBOX);
 
     // Una sola escritura: los bits de arriba dicen a que nucleos, los de abajo
-    // que numero de timbre. El bit 16 es el primer nucleo.
-    let value = (1u64 << 16) | SGI_MAILBOX as u64;
+    // que numero de timbre.
+    let value = ((my_interface() as u64) << 16) | SGI_MAILBOX as u64;
     Ok(kernel_core::channel::Doorbell {
         writes: [(GICD + GICD_SGIR, value, 4), (0, 0, 0)],
         count: 1,
@@ -420,6 +470,8 @@ const AGENT_PRIORITY: u8 = 0xA0;
 /// `install` tiene que haber corrido antes.
 /// El registro del frame donde se escribe para disparar. Lo fija GICv2m.
 const V2M_SETSPI: u64 = 0x40;
+/// Y el que dice que numeros maneja.
+const V2M_TYPER: u64 = 0x08;
 
 /// Instala un handler para una interrupcion disparada por escritura (MSI).
 ///
@@ -444,16 +496,24 @@ pub unsafe fn install_msi(
     if raw {
         return Err(Error::NoRawPath);
     }
-    let Some(frame) = hw.msi else {
+    let Some(mut frame) = hw.msi else {
         return Err(Error::NoSuchInterrupt);
     };
+    if frame.spi_count == 0 {
+        // La maquina dijo donde esta el frame y no que numeros tiene. Lo dice el
+        // propio frame.
+        let typer = read_reg(frame.base, V2M_TYPER);
+        frame.spi_base = (typer >> 16) & 0x3FF;
+        frame.spi_count = typer & 0x3FF;
+    }
     if slot as u32 >= frame.spi_count {
         return Err(Error::NoSuchInterrupt);
     }
     let interrupt = frame.spi_base + slot as u32;
+    publish_handler(slot);
 
     write_byte(GICD, GICD_IPRIORITYR + interrupt as u64, AGENT_PRIORITY);
-    write_byte(GICD, GICD_ITARGETSR + interrupt as u64, 1);
+    write_byte(GICD, GICD_ITARGETSR + interrupt as u64, my_interface());
 
     // **Por flanco, y esto no es un detalle.** El frame no sostiene una linea:
     // hace un pulso, la sube y la baja. Por omision el GIC trata una
@@ -486,7 +546,7 @@ pub unsafe fn install_msi(
 pub unsafe fn install_agent(
     hw: &Hardware,
     interrupt: u32,
-    _slot: usize,
+    slot: usize,
     raw: bool,
 ) -> Result<kernel_core::channel::Doorbell, kernel_core::handlers::Error> {
     use kernel_core::handlers::Error;
@@ -505,12 +565,16 @@ pub unsafe fn install_agent(
         return Err(Error::IsKernels);
     }
     // Del 0 al 31 son las de nucleo a nucleo y las privadas de cada nucleo.
-    if interrupt < 32 || interrupt >= 1020 {
+    // Y cuantas hay en total lo dice el distribuidor, de a 32: a una que no
+    // existe se le puede escribir sin que se queje, y no suena nunca.
+    let lines = ((read_reg(GICD, GICD_TYPER) & 0x1F) + 1) * 32;
+    if interrupt < 32 || interrupt >= lines.min(NOT_AN_INTERRUPT) {
         return Err(Error::NoSuchInterrupt);
     }
+    publish_handler(slot);
 
     write_byte(GICD, GICD_IPRIORITYR + interrupt as u64, AGENT_PRIORITY);
-    write_byte(GICD, GICD_ITARGETSR + interrupt as u64, 1);
+    write_byte(GICD, GICD_ITARGETSR + interrupt as u64, my_interface());
     write_reg(GICD, GICD_ISENABLER + (interrupt as u64 / 32) * 4, 1 << (interrupt % 32));
 
     // Como hacerla sonar a proposito: marcarla pendiente en el distribuidor.

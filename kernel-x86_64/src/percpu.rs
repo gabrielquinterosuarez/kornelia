@@ -70,6 +70,45 @@ static mut BLOCKS: [PerCpu; SLOTS] = [const { PerCpu::new() }; SLOTS];
 /// Donde el CPU guarda la base de GS.
 const IA32_GS_BASE: u32 = 0xC000_0101;
 
+/// Y una copia que el codigo sin privilegio **no puede tocar**.
+///
+/// La base de GS si la puede cambiar: `mov gs, ax` es legal en anillo 3, y con
+/// eso el kernel encontraba su bloque en cualquier lado. Alcanzaban tres
+/// instrucciones para dejar la maquina muda.
+const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+/// Lo primero que hace toda entrada al kernel: recuperar GS y la direccion de
+/// las copias de cadenas.
+///
+/// El CPU trae una instruccion para esto, `swapgs`, que **intercambia** las dos
+/// bases. No se usa a proposito: hay que ejecutarla exactamente una vez por cada
+/// cambio de anillo, y la interrupcion que no se puede tapar llega justo en el
+/// medio. Copiar siempre de la que nadie toca se puede repetir cuantas veces
+/// haga falta y da lo mismo.
+///
+/// Y `cld`: la bandera de direccion tampoco la limpia el CPU al entrar, y el
+/// compilador da por sentado que esta en cero.
+///
+/// No cambia ningun registro. La pila tiene que ser una del kernel.
+macro_rules! entering {
+    () => {
+        r#"
+    push rax
+    push rcx
+    push rdx
+    mov ecx, 0xC0000102
+    rdmsr
+    mov ecx, 0xC0000101
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    cld
+"#
+    };
+}
+pub(crate) use entering;
+
 /// Engancha el bloque de esta ranura al nucleo que esta corriendo.
 ///
 /// # Safety
@@ -80,13 +119,15 @@ pub unsafe fn install_block(slot: usize) {
     b.slot = slot as u64;
 
     let addr = b as *mut PerCpu as u64;
-    core::arch::asm!(
-        "wrmsr",
-        in("ecx") IA32_GS_BASE,
-        in("eax") addr as u32,
-        in("edx") (addr >> 32) as u32,
-        options(nomem, nostack, preserves_flags),
-    );
+    for which in [IA32_GS_BASE, IA32_KERNEL_GS_BASE] {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") which,
+            in("eax") addr as u32,
+            in("edx") (addr >> 32) as u32,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
 }
 
 /// La ranura del nucleo que esta corriendo.

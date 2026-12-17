@@ -104,6 +104,8 @@ impl Platform for Fake {
         Err(crate::handlers::Error::NoSuchInterrupt)
     }
 
+    unsafe fn uninstall_irq(&mut self, _interrupt: u32, _slot: usize) {}
+
     unsafe fn install_deadline(&mut self) -> Result<(), &'static str> {
         Err("la plataforma de prueba no tiene reloj")
     }
@@ -292,7 +294,7 @@ fn only_what_is_free_counts_as_free() {
         Region::new(12288, 4096, Kind::Free),
         Region::new(16384, 1 << 30, Kind::Mmio),
     ];
-    let m = Machine { regions: &REGIONS, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None };
+    let m = Machine { regions: &REGIONS, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
 
     // 8 KiB: las dos regiones libres. Ni el firmware ni el MMIO cuentan, por
     // mas que el MMIO sea 1 GiB de espacio direccionable.
@@ -600,7 +602,7 @@ static MAP: [Region; 4] = [
 ];
 
 fn machine() -> Machine {
-    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None }
+    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
 }
 
 #[test]
@@ -651,7 +653,7 @@ fn without_a_map_nothing_is_ours() {
 // ---------------------------------------------------------------------------
 
 fn from_regions(regions: &'static [Region]) -> Machine {
-    Machine { regions: regions, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None }
+    Machine { regions: regions, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
 }
 
 #[test]
@@ -849,7 +851,7 @@ static SAMPLE_MAP: [Region; 3] = [
 ];
 
 fn sample_machine() -> Machine {
-    Machine { regions: &SAMPLE_MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None }
+    Machine { regions: &SAMPLE_MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
 }
 
 fn request_of(bytes: u64) -> Request {
@@ -983,7 +985,7 @@ fn a_hole_beyond_the_identity_map_is_not_handed_out() {
     with_clean_table(|| {
         crate::paging::forget_mapped();
         let r = Request { bytes: 0x100, at: Some(4 << 30), ..Default::default() };
-        assert_eq!(claims::claim(&sample_machine(), r), Err(Error::Unmapped));
+        assert_eq!(claims::claim(&sample_machine(), r), Err(Error::Unreached));
     });
 }
 
@@ -1000,9 +1002,9 @@ fn a_hole_beyond_the_map_is_handed_out_once_mapped() {
         let m = sample_machine();
         let at = 4 << 30;
         let r = Request { bytes: 0x100, at: Some(at), ..Default::default() };
-        assert_eq!(claims::claim(&m, r), Err(Error::Unmapped));
+        assert_eq!(claims::claim(&m, r), Err(Error::Unreached));
 
-        assert!(crate::paging::note_mapped(at, at + crate::paging::GIB));
+        crate::paging::note_mapped(at, at + crate::paging::GIB);
         let c = claims::claim(&m, r).expect("mapeado, tiene que entregarse");
         assert_eq!(c.start, at);
         // Sigue siendo un hueco: mapearlo no es enterarse de que hay ahi (P4).
@@ -1018,7 +1020,7 @@ fn what_was_mapped_on_request_does_not_cover_its_neighbours() {
         crate::paging::forget_mapped();
         let m = sample_machine();
         let at = 8 << 30;
-        assert!(crate::paging::note_mapped(at, at + crate::paging::GIB));
+        crate::paging::note_mapped(at, at + crate::paging::GIB);
         assert!(crate::paging::covers(&m, at, at + 0x1000));
         // El GiB de al lado no se mapeo, asi que sigue sin alcanzarse.
         assert!(!crate::paging::covers(&m, at + crate::paging::GIB, at + crate::paging::GIB + 0x1000));
@@ -1518,7 +1520,7 @@ fn with_clean_mailbox<T>(f: impl FnOnce() -> T) -> T {
 fn a_well_built_mailbox_is_adopted() {
     with_clean_mailbox(|| {
         let b = mailbox(64);
-        let m = unsafe { channel::adopt(7, b.as_ptr() as u64, b.len() as u64) }.unwrap();
+        let m = unsafe { channel::adopt(7, b.as_ptr() as u64, b.len() as u64, peek) }.unwrap();
         assert_eq!(m.capacity(), 64);
         assert_eq!(m.handle, 7);
         assert!(channel::current().is_some());
@@ -1536,7 +1538,7 @@ fn without_a_signature_it_is_not_adopted() {
         let mut b = mailbox(64);
         b[0] = 0;
         assert_eq!(
-            unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64) },
+            unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64, peek) },
             Err(channel::Error::NoMagic)
         );
         assert!(channel::current().is_none());
@@ -1549,14 +1551,14 @@ fn an_impossible_capacity_is_rejected() {
         // Cero.
         let b = mailbox(0);
         assert_eq!(
-            unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64) },
+            unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64, peek) },
             Err(channel::Error::BadCapacity)
         );
         // Y una que no es potencia de dos: dar la vuelta seria una division.
         let mut b = mailbox(64);
         b[8..12].copy_from_slice(&100u32.to_le_bytes());
         assert_eq!(
-            unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64) },
+            unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64, peek) },
             Err(channel::Error::BadCapacity)
         );
     });
@@ -1570,12 +1572,12 @@ fn a_mailbox_that_does_not_fit_is_rejected() {
         let b = mailbox(64);
         let short = b.len() as u64 - 1;
         assert_eq!(
-            unsafe { channel::adopt(1, b.as_ptr() as u64, short) },
+            unsafe { channel::adopt(1, b.as_ptr() as u64, short, peek) },
             Err(channel::Error::TooSmall)
         );
         // Y ni el encabezado solo.
         assert_eq!(
-            unsafe { channel::adopt(1, b.as_ptr() as u64, 4) },
+            unsafe { channel::adopt(1, b.as_ptr() as u64, 4, peek) },
             Err(channel::Error::TooSmall)
         );
     });
@@ -1590,7 +1592,7 @@ fn what_the_agent_leaves_is_read_in_order() {
         // El agente avanza su indice despues de escribir.
         b[16..20].copy_from_slice(&3u32.to_le_bytes());
 
-        let m = unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64) }.unwrap();
+        let m = unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64, peek) }.unwrap();
         unsafe {
             assert_eq!(m.pop(), Some(0xAA));
             assert_eq!(m.pop(), Some(0xBB));
@@ -1604,7 +1606,7 @@ fn what_the_agent_leaves_is_read_in_order() {
 fn replies_are_left_for_the_agent() {
     with_clean_mailbox(|| {
         let b = mailbox(4);
-        let m = unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64) }.unwrap();
+        let m = unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64, peek) }.unwrap();
         unsafe {
             for x in [1u8, 2, 3, 4] {
                 assert!(m.push(x), "no entro un byte que si tenia lugar");
@@ -1626,7 +1628,7 @@ fn replies_are_left_for_the_agent() {
 fn the_ring_wraps_around() {
     with_clean_mailbox(|| {
         let mut b = mailbox(4);
-        let m = unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64) }.unwrap();
+        let m = unsafe { channel::adopt(1, b.as_ptr() as u64, b.len() as u64, peek) }.unwrap();
         unsafe {
             for x in [1u8, 2, 3, 4] {
                 assert!(m.push(x));
@@ -1730,12 +1732,7 @@ fn which_chunks_have_kernel_inside_is_recognized() {
         Region::new(0x1000, 0x1000, Kind::Kernel),
         Region::new(GIB, GIB, Kind::Free),
     ];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None };
-
-    assert!(paging_touches(&m, 0x1000, 0x2000), "el rango del kernel mismo");
-    assert!(paging_touches(&m, 0, 0x2000), "un rango que lo incluye");
-    assert!(!paging_touches(&m, 0, 0x1000), "justo antes no lo toca");
-    assert!(!paging_touches(&m, 0x2000, 0x3000), "justo despues tampoco");
+    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
 
     // Los dos pedazos hay que partirlos, por motivos distintos: el primero
     // porque tiene kernel adentro, el segundo porque tiene memoria libre y de
@@ -1752,30 +1749,10 @@ fn a_chunk_with_only_devices_is_not_split() {
         Region::new(0, 0x1000, Kind::Kernel),
         Region::new(3 * GIB, GIB, Kind::Mmio),
     ];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None };
+    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
     assert!(crate::paging::needs_split(&m, 0), "el del kernel si");
     assert!(!crate::paging::needs_split(&m, 3), "el de puro mmio no");
     assert!(!crate::paging::needs_split(&m, 2), "y uno vacio tampoco");
-}
-
-fn paging_touches(m: &Machine, a: u64, b: u64) -> bool {
-    crate::paging::touches_kernel(m, a, b)
-}
-
-/// El bloque de 2 MiB es el grano fino, y la consecuencia es que memoria del
-/// agente pegada al kernel queda del lado del kernel. Conviene que este escrito.
-#[test]
-fn fine_grain_drags_along_what_is_next_to_it() {
-    static MAP: [Region; 2] = [
-        Region::new(0x1000, 0x1000, Kind::Kernel),
-        Region::new(0x2000, 0x1000, Kind::Free),
-    ];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None };
-
-    // Las dos caen en el mismo bloque de 2 MiB, asi que el bloque entero queda
-    // fuera del alcance del agente aunque una de las dos sea libre.
-    let block = crate::paging::BLOCK;
-    assert!(crate::paging::touches_kernel(&m, 0, block));
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,8 +1914,9 @@ fn the_interrupt_controller_comes_out_of_the_tree() {
     assert_eq!(i.address, 0x0800_0000);
     // La version importa: el codigo que lo programa no es el mismo.
     assert_eq!(i.version, 3);
-    // El segundo rango del `reg`, que en GICv3 es el redistribuidor.
-    assert_eq!(i.cpu_interface, 0x080a_0000);
+    // El segundo rango del `reg` en GICv3 es el redistribuidor, que **no** es la
+    // interfaz de nucleo: programarlo como si lo fuera dejaba mudo al kernel.
+    assert_eq!(i.cpu_interface, 0);
 }
 
 #[test]
@@ -1982,12 +1960,12 @@ fn what_the_machine_said_beats_what_can_be_deduced() {
     use crate::memory::Caching;
     static MAP: [Region; 1] =
         [Region { start: 0, bytes: GIB, kind: Kind::Reserved, caching: Caching::WriteBack }];
-    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None };
+    let m = Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
     assert_eq!(crate::paging::attr_of(&m, 0), crate::paging::Attr::Memory);
 
     // Y la misma region sin el dato cae en la deduccion de siempre.
     static NO_DATA: [Region; 1] = [Region::new(0, GIB, Kind::Reserved)];
-    let m = Machine { regions: &NO_DATA, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None };
+    let m = Machine { regions: &NO_DATA, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 };
     assert_eq!(crate::paging::attr_of(&m, 0), crate::paging::Attr::Device);
 }
 
@@ -2011,6 +1989,7 @@ fn one_uncacheable_piece_decides_for_the_whole_page() {
         failure: None,
         blob: crate::machine::Blob::Absent,
         screen: None,
+        dropped_regions: 0,
     };
     assert_eq!(crate::paging::attr_of(&m, 0), crate::paging::Attr::Device);
 }
@@ -2031,5 +2010,278 @@ fn both_ways() -> Machine {
     // `boot-uefi`, que es quien habla UEFI (D24).
     static MAP: [Region; 1] =
         [Region { start: 0, bytes: GIB, kind: Kind::Free, caching: Caching::WriteBack }];
-    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None }
+    Machine { regions: &MAP, tables: Tables::default(), failure: None, blob: crate::machine::Blob::Absent, screen: None, dropped_regions: 0 }
+}
+
+/// Lee como leeria el kernel, sin la red: en los tests no hay quien rechace.
+fn peek(at: u64) -> Option<u32> {
+    Some(unsafe { core::ptr::read_unaligned(at as *const u32) })
+}
+
+// --- El lector de CBOR de a un byte ------------------------------------------
+
+/// Tiene que decir lo mismo que `scan`, en **cada** prefijo: es el que decide
+/// donde termina un pedido, y un byte de diferencia pega dos pedidos.
+#[test]
+fn the_byte_by_byte_scanner_agrees_with_scan() {
+    use crate::cbor::{Scanner, Step};
+    let mut buf = [0u8; 4096];
+    let mut w = Writer::new(&mut buf);
+    w.array(3);
+    w.uint(70_000);
+    w.text("mem.write");
+    w.map(5);
+    w.text("handle");
+    w.uint(3);
+    w.text("bytes");
+    w.bytes(&[0xFF; 300]);
+    w.text("regs");
+    w.map(0);
+    w.text("what");
+    w.array(0);
+    w.text("");
+    w.bytes(&[]);
+    let whole = w.finish().unwrap();
+
+    let mut s = Scanner::new();
+    for i in 0..whole.len() {
+        let step = s.push(whole[i], 4096);
+        match scan(&whole[..=i]) {
+            Scan::Incomplete => assert_eq!(step, Step::More, "byte {i}"),
+            Scan::Complete(n) => {
+                assert_eq!(n, i + 1);
+                assert_eq!(step, Step::Done, "byte {i}");
+            }
+            Scan::Malformed => panic!("el mensaje esta bien"),
+        }
+    }
+    // Y sirve para el siguiente.
+    s.reset();
+    assert_eq!(s.push(0x01, 4096), Step::Done);
+}
+
+/// Una cabecera que promete mas de lo que entra se rechaza **ahi**, no despues
+/// de esperar sesenta y cuatro mil bytes que no van a venir.
+#[test]
+fn an_impossible_length_is_rejected_at_the_header() {
+    use crate::cbor::{Scanner, Step};
+    for header in [[0x5bu8, 1, 0, 0, 0, 0, 0, 0, 0], [0x9b, 0, 0, 0, 1, 0, 0, 0, 0]] {
+        let mut s = Scanner::new();
+        let last = header.iter().map(|b| s.push(*b, 64 * 1024)).last();
+        assert_eq!(last, Some(Step::TooLarge));
+    }
+    let mut s = Scanner::new();
+    assert_eq!(s.push(0x1c, 64), Step::Malformed);
+}
+
+/// D14: el que se va a mitad de un pedido no deja el canal mudo para el que
+/// vuelve.
+#[test]
+fn half_a_request_does_not_swallow_the_next_one() {
+    use crate::cbor::Step;
+    let mut i = Box::new(crate::protocol::Intake::new());
+    // Medio pedido, y silencio.
+    for b in [0x83, 0x01, 0x68, b'd'] {
+        assert_eq!(i.push(b, 10, Some(100)), Step::More);
+    }
+    // Mucho despues, uno entero y corto.
+    assert_eq!(i.push(0x01, 5000, Some(100)), Step::Done);
+
+    // Pero una pausa corta adentro de un pedido no lo parte, y sin reloj no se
+    // abandona nunca.
+    let mut i = Box::new(crate::protocol::Intake::new());
+    assert_eq!(i.push(0x82, 10, Some(100)), Step::More);
+    assert_eq!(i.push(0x01, 90, Some(100)), Step::More);
+    assert_eq!(i.push(0x01, 180, Some(100)), Step::Done);
+    let mut i = Box::new(crate::protocol::Intake::new());
+    assert_eq!(i.push(0x82, 10, None), Step::More);
+    assert_eq!(i.push(0x01, 1 << 40, None), Step::More);
+}
+
+/// Un buzon desalineado mataba al kernel en aarch64, donde los indices no se
+/// pueden leer asi.
+#[test]
+fn a_misaligned_mailbox_is_refused() {
+    let mut read = false;
+    let r = unsafe {
+        channel::adopt(1, 0x1001, 4096, |_| {
+            read = true;
+            None
+        })
+    };
+    assert_eq!(r, Err(channel::Error::Misaligned));
+    assert!(!read, "ni se tiene que tocar");
+    // Y memoria que la maquina no deja leer se dice, en vez de morir.
+    let r = unsafe { channel::adopt(1, 0x1000, 4096, |_| None) };
+    assert_eq!(r, Err(channel::Error::Unreadable));
+}
+
+/// El kernel no escribe donde le digan: escribe en memoria que sea del que pide.
+#[test]
+fn only_memory_claimed_without_privilege_counts_as_the_askers() {
+    with_clean_table(|| {
+        let r = Request { bytes: 0x1000, at: Some(0x99000), ..Default::default() };
+        let c = claims::claim(&sample_machine(), r).unwrap();
+        assert!(!claims::user_owns(0x99000, 16), "es un reclamo, pero no sin privilegio");
+        claims::mark_user(c.handle);
+        assert!(claims::user_owns(0x99000, 0x1000));
+        assert!(!claims::user_owns(0x99000, 0x1001));
+        assert!(!claims::user_owns(0x99008, u64::MAX));
+        assert!(!claims::user_owns(0x98fff, 16));
+    });
+}
+
+/// Redondear algo enorme al bloque daba la vuelta, y se entregaba un reclamo de
+/// cero bytes.
+#[test]
+fn rounding_an_enormous_request_does_not_wrap_to_zero() {
+    with_clean_table(|| {
+        let r = Request { bytes: u64::MAX, user: true, ..Default::default() };
+        assert_eq!(claims::claim(&sample_machine(), r), Err(Error::NoRoom));
+    });
+}
+
+/// Un corte pedido antes de que el trabajo empiece no se pierde.
+#[test]
+fn a_cancel_that_arrives_early_is_still_there() {
+    use crate::work;
+    let slot = crate::cores::MAX;
+    work::clear_cancel(slot);
+    assert!(!work::cancelled_before_start(slot));
+    work::ask_cancel(slot);
+    assert!(work::cancelled_before_start(slot));
+    // Y se consume: el siguiente no se corta solo.
+    assert!(!work::cancelled_before_start(slot));
+}
+
+// --- Lo que una maquina real dice y la de prueba no --------------------------
+
+/// Los nucleos pueden venir **antes** que el distribuidor: el orden no lo fija
+/// nadie. La direccion de la interfaz se perdia y el kernel quedaba sin timbres.
+#[test]
+fn the_gic_interface_survives_any_order() {
+    let mut gicc = vec![0u8; 74];
+    gicc[10..14].copy_from_slice(&1u32.to_le_bytes());
+    gicc[30..38].copy_from_slice(&0x0801_0000u64.to_le_bytes()); // offset 32
+    let mut gicd = vec![0u8; 22];
+    gicd[6..14].copy_from_slice(&0x0800_0000u64.to_le_bytes());
+    gicd[18] = 2;
+    for order in [[entry(11, &gicc), entry(12, &gicd)], [entry(12, &gicd), entry(11, &gicc)]] {
+        let mut body = vec![0u8; 8];
+        order.into_iter().for_each(|e| body.extend(e));
+        let (xsdt, _fixed) = machine_with_acpi(&[acpi_table(b"APIC", &body)]);
+        let i = read_hw(&xsdt).interrupts.expect("no encontro el GIC");
+        assert_eq!((i.address, i.cpu_interface), (0x0800_0000, 0x0801_0000));
+    }
+}
+
+/// Una PC con graficos integrados trae dos unidades de IOMMU, y la primera es la
+/// de la pantalla. Quedarse con esa dejaba a todos los demas aparatos sueltos.
+#[test]
+fn every_iommu_unit_is_read_and_so_is_what_the_firmware_reserved() {
+    let mut body = vec![38u8, 0]; // 39 bits
+    body.extend([0u8; 10]);
+    for base in [0xFED9_0000u64, 0xFED9_1000] {
+        body.extend(0u16.to_le_bytes()); // DRHD
+        body.extend(16u16.to_le_bytes());
+        body.extend([0u8; 4]);
+        body.extend(base.to_le_bytes());
+    }
+    body.extend(1u16.to_le_bytes()); // RMRR
+    body.extend(32u16.to_le_bytes());
+    body.extend([0u8; 4]);
+    body.extend(0xB000_0000u64.to_le_bytes());
+    body.extend(0xB000_1FFFu64.to_le_bytes());
+    body.extend([1, 8, 0, 0, 0, 0, 2, 0]); // el aparato 00:02.0
+
+    let (xsdt, _fixed) = machine_with_acpi(&[acpi_table(b"DMAR", &body)]);
+    let i = read_hw(&xsdt).iommu.expect("no encontro el IOMMU");
+    assert_eq!(i.address_width, 39);
+    assert_eq!(i.units, &[0xFED9_0000, 0xFED9_1000]);
+    assert_eq!(i.reserved, &[acpi::Reserved { device: 0x10, start: 0xB000_0000, bytes: 0x2000 }]);
+}
+
+/// Una consola apagada no es una consola en la direccion cero, y una que no es
+/// un PL011 no se puede manejar como si lo fuera.
+#[test]
+fn a_console_that_cannot_be_used_is_not_offered_as_one() {
+    let spcr = |kind: u8, space: u8, address: u64| {
+        let mut b = vec![0u8; 44];
+        b[0] = kind; // offset 36
+        b[4] = space; // offset 40
+        b[8..16].copy_from_slice(&address.to_le_bytes());
+        let (xsdt, fixed) = machine_with_acpi(&[acpi_table(b"SPCR", &b)]);
+        let serial = read_hw(&xsdt).serial;
+        drop(fixed);
+        serial
+    };
+    assert!(spcr(3, 0, 0).is_none());
+    assert!(spcr(3, 0, 0x0900_0000).unwrap().pl011);
+    assert!(!spcr(0, 0, 0x0900_0000).unwrap().pl011, "un 16550");
+    assert!(!spcr(3, 1, 0x3F8).unwrap().pl011, "en puertos de E/S");
+}
+
+/// Lo que no entra se cuenta: informar menos nucleos de los que hay, callado, es
+/// mentir por omision (P4).
+#[test]
+fn what_does_not_fit_is_counted() {
+    let mut body = vec![0u8; 8];
+    for _ in 0..300 {
+        body.extend(entry(0, &[0, 0, 1, 0, 0, 0]));
+    }
+    let (xsdt, _fixed) = machine_with_acpi(&[acpi_table(b"APIC", &body)]);
+    let hw = read_hw(&xsdt);
+    assert_eq!(hw.cpus.len(), 256);
+    assert_eq!(acpi::dropped()[0], 44);
+    drop(hw);
+}
+
+/// Un arbol como el de una Raspberry Pi: los aparatos cuelgan de un bus que ve
+/// el mundo corrido, hay varios puertos serie, uno esta apagado, y cual es la
+/// consola lo dice un apodo.
+fn tree_with_a_bus(stdout: &str) -> Vec<u8> {
+    let mut b = Blob::new();
+    b.begin("");
+    b.cells("#address-cells", &[2]);
+    b.cells("#size-cells", &[1]);
+    b.begin("chosen");
+    b.prop("stdout-path", format!("{stdout}\0").as_bytes());
+    b.end();
+    b.begin("aliases");
+    b.prop("serial0", b"/soc/serial@7e201a00\0");
+    b.end();
+    b.begin("soc");
+    b.cells("#address-cells", &[1]);
+    b.cells("#size-cells", &[1]);
+    b.cells("ranges", &[0x7e00_0000, 0, 0xfe00_0000, 0x0180_0000]);
+    for (name, at, status) in [
+        ("serial@7e201400", 0x7e20_1400u32, "disabled"),
+        ("serial@7e201000", 0x7e20_1000, "okay"),
+        ("serial@7e201a00", 0x7e20_1a00, "okay"),
+    ] {
+        b.begin(name);
+        b.prop("compatible", b"arm,pl011\0");
+        b.cells("reg", &[at, 0x200]);
+        b.prop("status", format!("{status}\0").as_bytes());
+        b.end();
+    }
+    b.end();
+    b.end();
+    b.finish()
+}
+
+#[test]
+fn an_address_inside_a_bus_is_translated() {
+    // Sin traducir, 0x7e201000 cae en medio de la RAM: el kernel se mudaba ahi.
+    let blob = tree_with_a_bus("/soc/serial@7e201000:115200n8");
+    assert_eq!(read_tree(&blob).serial.unwrap().address, 0xfe20_1000);
+}
+
+#[test]
+fn the_console_is_the_one_the_tree_names() {
+    let blob = tree_with_a_bus("serial0:115200n8");
+    assert_eq!(read_tree(&blob).serial.unwrap().address, 0xfe20_1a00);
+    // Si nombra una apagada o una que no esta, la primera que sirva.
+    let blob = tree_with_a_bus("/soc/serial@7e201400");
+    assert_eq!(read_tree(&blob).serial.unwrap().address, 0xfe20_1000);
 }

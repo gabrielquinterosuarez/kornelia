@@ -31,7 +31,7 @@
 //! mandar lo que si se reconocio: devolver menos de lo pedido sin decirlo seria
 //! el kernel mintiendo por omision.
 
-use crate::cbor::{self, Reader, Scan, Writer};
+use crate::cbor::{self, Reader, Writer};
 use crate::acpi::Hardware;
 use crate::channel;
 use crate::claims;
@@ -58,7 +58,68 @@ const MAX_RESPONSE: usize = 64 * 1024;
 /// para el envoltorio.
 const MAX_READ: u64 = 32 * 1024;
 
-static mut INBOX: [u8; MAX_REQUEST] = [0; MAX_REQUEST];
+/// Cuanto puede quedarse callado el que habla **a mitad de un pedido** antes de
+/// darlo por abandonado.
+///
+/// D14 dice que el agente se puede ir y volver. Si se iba en el medio de un
+/// pedido, esa mitad quedaba guardada para siempre y lo primero que mandaba al
+/// volver se le pegaba atras: el cable quedaba mudo, que es lo unico que un
+/// cordon no puede hacer (D17).
+///
+/// Tres segundos es muchisimo mas que el hueco entre dos bytes de alguien que
+/// esta hablando, y poco para alguien que vuelve. No hace falta un timbre que
+/// avise: se mira cuando llega el byte siguiente, que es el unico momento en que
+/// importa.
+const ABANDONED_MS: u64 = 3000;
+
+/// Lo que va llegando por un canal.
+///
+/// **Uno por canal.** Con uno solo para los dos, medio pedido por el buzon —un
+/// datagrama que se pierde alcanza— y los bytes del cable se guardaban a
+/// continuacion: el canal que escribio el agente podia dejar sordo al cordon.
+pub(crate) struct Intake {
+    buf: [u8; MAX_REQUEST],
+    n: usize,
+    scanner: cbor::Scanner,
+    /// Cuando llego el ultimo byte, en pasos del contador de la maquina.
+    last: u64,
+}
+
+impl Intake {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0; MAX_REQUEST],
+            n: 0,
+            scanner: cbor::Scanner::new(),
+            last: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.n = 0;
+        self.scanner.reset();
+    }
+
+    /// Guarda un byte que llego en `now`. `patience` es cuantos pasos del
+    /// contador puede haber de silencio adentro de un pedido; sin reloj no se
+    /// sabe, y no se abandona nada.
+    pub(crate) fn push(&mut self, b: u8, now: u64, patience: Option<u64>) -> cbor::Step {
+        if self.n > 0 && patience.is_some_and(|most| now.wrapping_sub(self.last) > most) {
+            self.clear();
+            serial::abandon();
+        }
+        self.last = now;
+        if self.n == self.buf.len() {
+            return cbor::Step::TooLarge;
+        }
+        self.buf[self.n] = b;
+        self.n += 1;
+        self.scanner.push(b, MAX_REQUEST as u64)
+    }
+}
+
+static mut FROM_CABLE: Intake = Intake::new();
+static mut FROM_MAILBOX: Intake = Intake::new();
 static mut OUTBOX: [u8; MAX_RESPONSE] = [0; MAX_RESPONSE];
 
 /// Por donde llego el pedido que se esta atendiendo.
@@ -98,8 +159,9 @@ pub const MARKER: &str = "-- CBOR --";
 
 /// Atiende el cordon umbilical para siempre.
 pub fn serve<P: Platform>(p: &mut P, m: &Machine, hw: &Hardware, with_doorbell: bool) -> ! {
-    let inbox = unsafe { &mut *core::ptr::addr_of_mut!(INBOX) };
-    let mut n = 0usize;
+    // Se averigua una vez: preguntarle el ritmo a la maquina no siempre es
+    // gratis, y con cada byte seria mucho.
+    let patience = p.clock().map(|c| c.ticks_for_ms(ABANDONED_MS));
 
     loop {
         // Con timbre, los bytes los dejó quien atendió el timbre y acá solo se
@@ -149,34 +211,43 @@ pub fn serve<P: Platform>(p: &mut P, m: &Machine, hw: &Hardware, with_doorbell: 
             continue;
         };
 
-        if n < inbox.len() {
-            inbox[n] = b;
-            n += 1;
-        } else {
+        // SAFETY: este bucle es el unico que los toca.
+        let intake = unsafe {
+            match ORIGIN {
+                Origin::Mailbox => &mut *core::ptr::addr_of_mut!(FROM_MAILBOX),
+                _ => &mut *core::ptr::addr_of_mut!(FROM_CABLE),
+            }
+        };
+
+        match intake.push(b, p.ticks(), patience) {
+            cbor::Step::More => {}
+
             // Un pedido mas grande que el buffer no se puede completar nunca.
             // Se avisa y se tira, en vez de quedarse callado para siempre.
-            reply_error(p, 0, "request too large");
-            n = 0;
-            continue;
-        }
+            cbor::Step::TooLarge => {
+                reply_error(p, 0, "request too large");
+                intake.clear();
+            }
 
-        match cbor::scan(&inbox[..n]) {
-            Scan::Incomplete => {}
-
-            Scan::Malformed => {
+            cbor::Step::Malformed => {
                 // No sirve esperar mas bytes: lo que hay ya no puede volverse
                 // valido. Se descarta todo y se arranca de nuevo.
                 reply_error(p, 0, "malformed cbor");
-                n = 0;
+                intake.clear();
             }
 
-            Scan::Complete(length) => {
-                dispatch(p, &inbox[..length], m, hw);
+            cbor::Step::Done => {
+                dispatch(p, &intake.buf[..intake.n], m, hw);
+                intake.clear();
 
-                // Lo que vino pegado atras es el pedido siguiente: se corre al
-                // principio en vez de tirarlo.
-                inbox.copy_within(length..n, 0);
-                n -= length;
+                // Atender pudo tardar, y ese rato no es silencio de nadie: lo que
+                // llego mientras tanto estaba esperando.
+                let now = p.ticks();
+                // SAFETY: idem, y `intake` ya no se usa.
+                unsafe {
+                    (*core::ptr::addr_of_mut!(FROM_CABLE)).last = now;
+                    (*core::ptr::addr_of_mut!(FROM_MAILBOX)).last = now;
+                }
             }
         }
     }
@@ -192,15 +263,18 @@ static mut BLOB_HW: *const Hardware = core::ptr::null();
 /// La ventanilla del blob: atiende **un** pedido y deja la respuesta en su
 /// buffer. Devuelve cuantos bytes ocupa, o 0 si no se pudo.
 ///
-/// El blob corre con privilegio completo y en el mismo espacio de direcciones,
-/// asi que no le hace falta una ventanilla del estilo de `supervised`: llama a
-/// esta funcion como a cualquier otra. Y adentro es el mismo `dispatch` de los
-/// once verbos — lo unico distinto es por donde sale la respuesta (D17).
+/// El blob corre sin privilegio (D29) y llega aca por la puerta de servicio.
+/// Adentro es el mismo `dispatch` de los once verbos — lo unico distinto es por
+/// donde sale la respuesta (D17).
+///
+/// **Los dos rangos se comprueban.** El kernel lee y escribe con sus permisos,
+/// no con los del blob: creerle las direcciones seria dejar que codigo sin
+/// privilegio escriba en cualquier lado usando las manos del kernel, que es lo
+/// que D27 dice que no puede hacer.
 ///
 /// # Safety
 ///
-/// `req` y `out` tienen que ser rangos validos de `len` y `cap` bytes. Nadie los
-/// puede comprobar: el blob corre `raw` y ya podia escribir donde quisiera.
+/// Solo desde la puerta, con `open_blob_gate` hecho.
 unsafe extern "C" fn serve_blob<P: Platform>(
     req: *const u8,
     len: usize,
@@ -208,7 +282,10 @@ unsafe extern "C" fn serve_blob<P: Platform>(
     cap: usize,
 ) -> usize {
     // SAFETY: los tres los dejó `open_blob_gate` y valen mientras el blob corre.
-    if req.is_null() || out.is_null() || unsafe { BLOB_P }.is_null() {
+    if unsafe { BLOB_P }.is_null()
+        || !claims::user_owns(req as u64, len as u64)
+        || !claims::user_owns(out as u64, cap as u64)
+    {
         return 0;
     }
     let p = unsafe { &mut *(BLOB_P as *mut P) };
@@ -505,7 +582,19 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
             w.text("handlers");
             w.array(handlers::count());
             for h in handlers::all() {
-                w.map(5);
+                w.map(6);
+                // Si su codigo fallo, y desde entonces no se lo llama mas.
+                w.text("fault");
+                match h.fault {
+                    None => w.null(),
+                    Some((cause, pc)) => {
+                        w.map(2);
+                        w.text("cause");
+                        w.text(cause.code());
+                        w.text("pc");
+                        w.uint(pc);
+                    }
+                }
                 w.text("interrupt");
                 w.uint(h.interrupt as u64);
                 w.text("entry");
@@ -572,7 +661,13 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
             match hw.iommu {
                 None => w.null(),
                 Some(i) => {
-                    w.map(6);
+                    w.map(8);
+                    // Cuantas unidades hay, y cuantos pedazos de memoria dejo
+                    // permitidos el firmware sin que nadie los declare.
+                    w.text("units");
+                    w.uint(i.units.len() as u64);
+                    w.text("firmware_grants");
+                    w.uint(i.reserved.len() as u64);
                     // Como lo llama la maquina, sin traducir (P4).
                     w.text("kind");
                     w.text(i.kind);
@@ -659,10 +754,22 @@ fn write_index(
     arch: &str,
     clock: Option<crate::platform::Clock>,
 ) {
-    w.map(15);
+    w.map(16);
 
     w.text("arch");
     w.text(arch);
+
+    // Lo que la maquina informo y a este kernel no le entro. Todo en cero es lo
+    // normal; cualquier otra cosa quiere decir que lo de abajo esta recortado.
+    w.text("left_out");
+    let counts = crate::acpi::dropped();
+    w.map(1 + counts.len());
+    w.text("regions");
+    w.uint(m.dropped_regions as u64);
+    for (name, n) in crate::acpi::DROPPED_NAMES.iter().zip(counts) {
+        w.text(name);
+        w.uint(n as u64);
+    }
 
     w.text("sections");
     w.array(14);
@@ -959,6 +1066,17 @@ fn reply_error<P: Platform>(p: &mut P, id: u64, reason: &str) {
     }
 }
 
+/// Cuanto se espera a que el agente vacie su buzon para que entre la respuesta.
+const DRAIN_MS: u64 = 100;
+/// Y en vueltas, para la maquina sin reloj.
+const DRAIN_ROUNDS: u64 = 1_000_000;
+
+/// De que pedido es una respuesta ya armada.
+fn answered_id(bytes: &[u8]) -> u64 {
+    let mut r = Reader::new(bytes);
+    r.array().and_then(|_| r.uint()).unwrap_or(0)
+}
+
 /// Contesta por donde llegó el pedido (D17).
 fn emit<P: Platform>(p: &mut P, bytes: &[u8]) {
     let origin = unsafe { ORIGIN };
@@ -981,14 +1099,48 @@ fn emit<P: Platform>(p: &mut P, bytes: &[u8]) {
 
     if origin == Origin::Mailbox {
         if let Some(m) = channel::current() {
+            // Entera o nada. Dejar la mitad que entraba le corrompia el canal al
+            // agente —lo siguiente quedaba pegado a media respuesta— y mandarla
+            // por el cable se la daba a alguien que no la habia pedido: D17 dice
+            // que se contesta **por donde llego**.
+            //
+            // Si entra en el anillo pero todavia esta ocupado, se le da un rato
+            // a quien lo vacia.
             // SAFETY: verificado al adoptarlo, y en memoria reclamada.
-            let whole = unsafe { bytes.iter().all(|b| m.push(*b)) };
-            if whole {
+            let fits = |n: usize| move || unsafe { m.room() } >= n;
+            if bytes.len() <= m.capacity() as usize
+                && crate::platform::wait_until(p, DRAIN_MS, DRAIN_ROUNDS, fits(bytes.len()))
+            {
+                for b in bytes {
+                    unsafe { m.push(*b) };
+                }
                 return;
             }
-            // No entró. El cable siempre está, así que se contesta por ahí en
-            // vez de perder la respuesta en silencio.
+            // No entra. Se contesta eso, que es corto, para que el agente sepa
+            // que tiene que pedir menos o armar un buzon mas grande. Y si ni eso
+            // entra, queda contado.
+            let mut buf = [0u8; 96];
+            let mut w = Writer::new(&mut buf);
+            w.array(3);
+            w.uint(answered_id(bytes));
+            w.bool(false);
+            w.map(1);
+            w.text("error");
+            w.text("response does not fit in the mailbox");
+            match w.finish() {
+                Some(short) if unsafe { m.room() } >= short.len() => {
+                    for b in short {
+                        unsafe { m.push(*b) };
+                    }
+                }
+                _ => channel::lose_one(),
+            }
+            return;
         }
+        // El pedido vino por un buzon que ya no esta: lo solto ese mismo pedido.
+        // No hay por donde contestar, y el cable no lo pidio.
+        channel::lose_one();
+        return;
     }
 
     for b in bytes {
@@ -1156,15 +1308,15 @@ fn mem_claim<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine) {
     // Se mapea y se reintenta **una** vez. Sin esto el kernel seria la razon por
     // la que no se puede usar el aparato (P1), y en aarch64 lo era: los BARs de
     // PCIe caen en 512 GiB y el mapa que da el firmware llega a 257.
+    //
+    // Solo con `Unreached`, que quiere decir exactamente eso. Antes se intentaba
+    // con cualquier rango rechazado, y los pedidos mal hechos gastaban lugares.
     let mut result = claims::claim(m, request);
-    if let (Err(claims::Error::Unmapped), Some(at)) = (&result, a.at) {
-        let first = at / crate::paging::GIB * crate::paging::GIB;
-        let last = at.saturating_add(bytes).div_ceil(crate::paging::GIB) * crate::paging::GIB;
+    if let (Err(claims::Error::Unreached), Some(at)) = (&result, a.at) {
         // SAFETY: el rango esta fuera de lo mapeado —es justo por eso que
         // fallo— asi que no se le pisan los atributos a nada en uso.
-        if unsafe { p.map_device(first, last - first) }.is_ok()
-            && crate::paging::note_mapped(first, last)
-        {
+        if unsafe { p.map_device(at, bytes) }.is_ok() {
+            crate::paging::note_mapped(at, at + bytes);
             result = claims::claim(m, request);
         }
     }
@@ -1234,22 +1386,22 @@ fn mem_read<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
             // Y **con red**: la maquina puede rechazar el acceso, y ahi el
             // fault vuelve como respuesta en vez de dejar el cordon sin nadie
             // del otro lado (P5, deuda 16).
-            let mut refused = false;
+            let mut refused = None;
             let mut word = 0u64;
             w.bytes_by(len as usize, |i| {
                 let inside = i as u64 % width;
-                if inside == 0 && !refused {
+                if inside == 0 && refused.is_none() {
                     // SAFETY: la direccion salio de un reclamo vigente y el
                     // ancho ya se comprobo contra la alineacion.
                     match unsafe { p.guarded_read(addr + i as u64, width) } {
                         Some(v) => word = v,
-                        None => refused = true,
+                        None => refused = Some(addr + i as u64),
                     }
                 }
                 (word >> (8 * inside)) as u8
             });
-            if refused {
-                return reply_refused(p, id, addr);
+            if let Some(where_it_was) = refused {
+                return reply_refused(p, id, where_it_was);
             }
             finish_reply(p, id, w);
         }
@@ -1413,30 +1565,66 @@ fn release<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, hw: &Hardware) {
         };
     }
 
+    if let Err(e) = give_back(p, hw, handle) {
+        return reply_error(p, id, e);
+    }
+
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) };
+    let mut w = Writer::new(out);
+    w.array(3);
+    w.uint(id);
+    w.bool(true);
+    w.map(1);
+    w.text("released");
+    w.uint(handle);
+    finish_reply(p, id, w);
+}
+
+/// Devuelve un reclamo de memoria **con todo lo que se repartio sobre el**.
+///
+/// Es el unico camino para soltar memoria, y lo usan tanto el verbo como el
+/// arranque cuando termina el blob. Que haya uno solo es el punto: el que soltaba
+/// por su cuenta se olvidaba de lo que el otro si revocaba.
+///
+/// La regla: cada vez que un verbo le entrega algo al kernel —un buzon, un
+/// handler, un permiso— aca tiene que estar como se devuelve.
+///
+/// Si algo no se puede revocar **no se suelta**: memoria que otro todavia alcanza
+/// no esta libre, y decir que si es entregarsela al proximo.
+pub fn give_back<P: Platform>(
+    p: &mut P,
+    hw: &Hardware,
+    handle: u64,
+) -> Result<(), &'static str> {
+    let Some(c) = claims::get(handle) else {
+        return Err(claims::Error::NoSuchHandle.code());
+    };
+
+    // Los handlers que viven ahi. Primero que nada: de todo lo que hay para
+    // revocar, es lo unico que salta con privilegio a esta memoria.
+    while let Some(slot) = handlers::living_in(c.start, c.end()) {
+        if let Some(h) = handlers::at(slot) {
+            // SAFETY: la ranura esta instalada con ese numero.
+            unsafe { p.uninstall_irq(h.interrupt, slot) };
+        }
+        handlers::release_slot(slot);
+    }
+
     // Si era alcanzable sin privilegio, se le saca el permiso antes de soltarla:
     // memoria devuelta que sigue marcada seria un agujero silencioso.
-    if let Some(c) = claims::get(handle) {
-        if c.user {
-            // SAFETY: el rango sigue siendo el del reclamo, alineado al bloque.
-            let _ = unsafe { p.set_user_access(c.start, c.bytes, false) };
-        }
+    if c.user {
+        // SAFETY: el rango sigue siendo el del reclamo, alineado al bloque.
+        unsafe { p.set_user_access(c.start, c.bytes, false) }?;
     }
 
     // Y lo mismo con los aparatos: lo que se les permitio tocar se les quita
     // aca. Si quedara, el proximo reclamo caeria en memoria que un aparato
     // todavia alcanza, y eso no da fault — da memoria distinta (D8).
-    let mut revoked: [Option<dma::Grant>; dma::MAX] = [None; dma::MAX];
-    let mut n = 0;
-    dma::forget(handle, |g| {
-        if n < revoked.len() {
-            revoked[n] = Some(g);
-            n += 1;
-        }
-    });
-    for g in revoked.iter().flatten() {
+    for g in dma::all().filter(|g| g.handle == handle) {
         // SAFETY: el rango sigue siendo el del reclamo, que todavia no se solto.
-        let _ = unsafe { p.set_dma_access(hw, g.device, g.start, g.bytes, false) };
+        unsafe { p.set_dma_access(hw, g.device, g.start, g.bytes, false) }?;
     }
+    dma::forget(handle, |_| {});
 
     // Y si esa memoria era el buzon, el kernel deja de escuchar ahi. Es la
     // misma razon que las dos revocaciones de arriba, y faltaba: un buzon que
@@ -1450,19 +1638,8 @@ fn release<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, hw: &Hardware) {
     // puede llevarse puesto al que esta en uso.
     channel::forget(handle);
 
-    if !claims::release(handle) {
-        return reply_failure(p, id, claims::Error::NoSuchHandle);
-    }
-
-    let out = unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) };
-    let mut w = Writer::new(out);
-    w.array(3);
-    w.uint(id);
-    w.bool(true);
-    w.map(1);
-    w.text("released");
-    w.uint(handle);
-    finish_reply(p, id, w);
+    claims::release(handle);
+    Ok(())
 }
 
 fn write_claim(w: &mut Writer<'_>, c: &claims::Claim) {
@@ -1570,6 +1747,14 @@ fn exec<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
         return reply_error(p, id, "deadline_ms needs wait: nobody enforces it otherwise");
     }
 
+    // El blob ya esta corriendo en este nucleo, con su propio punto de
+    // recuperacion y su propia pila. Otro `exec` aca los pisaria, y al terminar
+    // volveria al lugar equivocado. Para correr algo mas tiene dos caminos que si
+    // sirven: llamarlo el mismo, o mandarlo a un nucleo que reclame.
+    if a.core.is_none() && unsafe { ORIGIN } == Origin::Blob {
+        return reply_error(p, id, "this core is already running the code that asks");
+    }
+
     // Se comprueba que la entrada este adentro del reclamo. Un byte alcanza:
     // hasta donde llega el codigo lo sabe el codigo, no el kernel.
     let entry = match claims::range_of(handle, off, 1) {
@@ -1642,6 +1827,10 @@ fn exec<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
             let until = a
                 .deadline_ms
                 .and_then(|ms| p.clock().map(|c| p.ticks().wrapping_add(c.ticks_for_ms(ms))));
+            // Un corte que haya quedado de antes no vale para este codigo. Va
+            // **antes** de armar el reloj: si el plazo vence antes del salto, la
+            // marca que deja es la que hace que no se llegue a saltar.
+            work::clear_cancel(cores::MAX);
             // SAFETY: la captura de excepciones esta puesta desde el arranque.
             unsafe { p.set_deadline(until) };
 
@@ -1825,20 +2014,36 @@ fn dma_allow<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, hw: &Hardware)
         return reply_failure(p, id, claims::Error::NoSuchHandle);
     };
 
-    // SAFETY: el rango salio de un reclamo vigente, asi que esta mapeado.
-    if let Err(e) =
-        unsafe { p.set_dma_access(hw, device as u32, c.start, c.bytes, true) }
-    {
-        return reply_error(p, id, e);
+    // Un numero que no entra no es "casi ese": recortado, es otro aparato.
+    let Ok(number) = u32::try_from(device) else {
+        return reply_error(p, id, "no such device number");
+    };
+    // El permiso se da por pagina. Con un reclamo mas chico, el aparato llegaria
+    // tambien a lo que haya en el resto de la pagina — que puede ser de otro
+    // reclamo, y nadie lo declaro.
+    if c.start % dma::GRAIN != 0 || c.bytes % dma::GRAIN != 0 {
+        return reply_error(p, id, "dma.allow needs a claim made of whole 4096-byte pages");
     }
 
-    match dma::record(dma::Grant { device: device as u32, handle, start: c.start, bytes: c.bytes })
-    {
-        // Que ya estuviera no es un fallo del pedido: el silicio quedo como el
-        // agente pidio, que es lo unico que importa.
-        Err(dma::Error::Already) => {}
-        Err(e) => return reply_error(p, id, e.code()),
-        Ok(()) => {}
+    // Que ya estuviera no es un fallo del pedido: el silicio ya esta como el
+    // agente lo quiere.
+    if !dma::allowed(number, handle) {
+        if !dma::has_room() {
+            return reply_error(p, id, dma::Error::TableFull.code());
+        }
+        // SAFETY: el rango salio de un reclamo vigente, asi que esta mapeado.
+        if let Err(e) = unsafe { p.set_dma_access(hw, number, c.start, c.bytes, true) } {
+            // Pudo haber quedado la mitad puesta. Se saca: un permiso que no
+            // esta anotado no se lo puede sacar nadie, y al soltar la memoria el
+            // aparato seguiria llegando.
+            // SAFETY: idem.
+            let _ = unsafe { p.set_dma_access(hw, number, c.start, c.bytes, false) };
+            return reply_error(p, id, e);
+        }
+        let grant = dma::Grant { device: number, handle, start: c.start, bytes: c.bytes };
+        if let Err(e) = dma::record(grant) {
+            return reply_error(p, id, e.code());
+        }
     }
 
     let out = unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) };
@@ -1894,8 +2099,20 @@ fn core_claim<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, hw: &Hardware
         // Es el que esta contestando este pedido.
         return reply_core_failure(p, id, cores::Error::IsBootCore);
     }
-    if cores::is_claimed(request) {
-        return reply_core_failure(p, id, cores::Error::Taken);
+    if let Some(c) = cores::all().find(|c| c.id == request) {
+        // Uno que se pidio y no llego a tiempo puede haber llegado despues. Si
+        // llego, sirve: se entrega el que ya tenia.
+        let late = cores::slot_of(c.handle).filter(|s| cores::has_arrived(*s));
+        match (c.state, late) {
+            (cores::State::Failed, Some(slot)) => {
+                cores::settle(slot, cores::State::Idle);
+                return reply_core(p, id, c.handle, request);
+            }
+            (cores::State::Failed, None) => {
+                return reply_core_failure(p, id, cores::Error::NeverArrived)
+            }
+            _ => return reply_core_failure(p, id, cores::Error::Taken),
+        }
     }
 
     let (slot, handle) = match cores::reserve(request) {
@@ -1909,19 +2126,17 @@ fn core_claim<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, hw: &Hardware
     // que el agente pidio es usarlo.
     if cores::has_arrived(slot) {
         cores::settle(slot, cores::State::Idle);
-        let out = unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) };
-        let mut w = Writer::new(out);
-        w.array(3);
-        w.uint(id);
-        w.bool(true);
-        write_core::<P>(&mut w, &cores::Core { handle, id: request, state: cores::State::Idle });
-        return finish_reply(p, id, w);
+        return reply_core(p, id, handle, request);
     }
 
     // SAFETY: las tablas de paginas y la captura de faults ya estan puestas;
     // el nucleo nuevo copia esa configuracion.
     if let Err(e) = unsafe { p.start_core(hw, request, slot) } {
-        cores::settle(slot, cores::State::Failed);
+        // No se llego a arrancar nada, asi que la ranura vuelve a estar libre:
+        // dejarla tomada haria que el reintento —soltar lo que molestaba y pedir
+        // de nuevo— diga "ya reclamado" por nada.
+        cores::settle(slot, cores::State::Idle);
+        let _ = cores::release(handle);
         return reply_core_failure(p, id, e);
     }
 
@@ -1934,13 +2149,17 @@ fn core_claim<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, hw: &Hardware
         return reply_core_failure(p, id, cores::Error::NeverArrived);
     }
     cores::settle(slot, cores::State::Idle);
+    reply_core(p, id, handle, request);
+}
 
+/// Un nucleo listo para recibir trabajo.
+fn reply_core<P: Platform>(p: &mut P, id: u64, handle: u64, core: u64) {
     let out = unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) };
     let mut w = Writer::new(out);
     w.array(3);
     w.uint(id);
     w.bool(true);
-    write_core::<P>(&mut w, &cores::Core { handle, id: request, state: cores::State::Idle });
+    write_core::<P>(&mut w, &cores::Core { handle, id: core, state: cores::State::Idle });
     finish_reply(p, id, w);
 }
 
@@ -2010,9 +2229,18 @@ fn listen<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
     };
 
     // SAFETY: el reclamo esta vigente y el identity map cubre toda la memoria.
-    match unsafe { channel::adopt(handle, c.start, c.bytes) } {
+    let adopted = unsafe {
+        channel::adopt(handle, c.start, c.bytes, |at| p.guarded_read(at, 4).map(|v| v as u32))
+    };
+    match adopted {
         Err(e) => reply_error(p, id, e.code()),
         Ok(m) => {
+            // Es un canal nuevo: lo que habia quedado a medias era del anterior.
+            // SAFETY: solo lo toca el bucle, que es quien llego hasta aca, y no
+            // por el buzon: por ahi lo que se esta atendiendo vive ahi adentro.
+            if unsafe { ORIGIN } != Origin::Mailbox {
+                unsafe { (*core::ptr::addr_of_mut!(FROM_MAILBOX)).clear() };
+            }
             let out = unsafe { &mut *core::ptr::addr_of_mut!(OUTBOX) };
             let mut w = Writer::new(out);
             w.array(3);
@@ -2039,7 +2267,10 @@ fn listen<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
 /// silencio. Un pedido al que le falta un byte se ve como CBOR malformado o
 /// como una maquina colgada, y sin este numero es un misterio (P4).
 fn write_cable(w: &mut Writer<'_>) {
-    w.map(2);
+    w.map(3);
+    // Pedidos que quedaron por la mitad, por cualquiera de los dos canales.
+    w.text("abandoned");
+    w.uint(crate::serial::abandoned());
     w.text("dropped");
     w.uint(crate::serial::dropped());
     w.text("buffer");
@@ -2047,7 +2278,11 @@ fn write_cable(w: &mut Writer<'_>) {
 }
 
 fn write_channel(w: &mut Writer<'_>) {
-    w.map(6);
+    w.map(7);
+
+    // Cuantas respuestas no entraron en el buzon.
+    w.text("lost");
+    w.uint(channel::lost());
 
     // Lo que el agente tiene que escribir para que el kernel lo reconozca.
     w.text("magic");
@@ -2148,9 +2383,20 @@ fn irq_install<P: Platform>(
         Ok(addr) => addr,
     };
 
+    // Un handler corre con privilegio (D27), y con privilegio el silicio no deja
+    // ejecutar una pagina que es del agente. `exec raw` ya lo rechazaba; aca se
+    // aceptaba, y la maquina moria la primera vez que sonaba.
+    if claims::get(handle).is_some_and(|c| c.user) {
+        return reply_error(p, id, "a handler needs memory not claimed for the agent");
+    }
+
     // Con MSI todavia no se sabe el numero —lo devuelve la arquitectura— asi
-    // que la ranura se toma con cero y se corrige apenas se sepa.
-    let asked = a.interrupt.unwrap_or(0) as u32;
+    // que la ranura se toma con uno que no existe y se corrige apenas se sepa.
+    // Con cero parecia que ya habia un handler en la interrupcion cero.
+    let asked = if by_write { Some(u32::MAX as u64) } else { a.interrupt };
+    let Some(asked) = asked.and_then(|n| u32::try_from(n).ok()) else {
+        return reply_error(p, id, handlers::Error::NoSuchInterrupt.code());
+    };
     let slot = match handlers::reserve(asked, entry, raw) {
         Err(e) => return reply_error(p, id, e.code()),
         Ok(s) => s,

@@ -46,6 +46,7 @@ type Status = usize;
 
 const SUCCESS: Status = 0;
 const ERROR_BIT: Status = 1 << (usize::BITS - 1);
+const NOT_FOUND: Status = ERROR_BIT | 14;
 const BUFFER_TOO_SMALL: Status = ERROR_BIT | 5;
 const INVALID_PARAMETER: Status = ERROR_BIT | 2;
 
@@ -166,7 +167,13 @@ struct BootServices {
 
     // Biblioteca
     protocols_per_handle: *mut c_void,
-    locate_handle_buffer: *mut c_void,
+    locate_handle_buffer: unsafe extern "efiapi" fn(
+        search: u32,
+        guid: *const Guid,
+        key: *mut c_void,
+        count: *mut usize,
+        handles: *mut *mut *mut c_void,
+    ) -> Status,
     /// Busca **el primero que haya** que ofrezca un protocolo, sin que haya que
     /// nombrar un handle. Es como se llega a la pantalla: no se sabe de antemano
     /// que aparato la maneja, y tampoco hace falta (P4).
@@ -269,6 +276,7 @@ const _: () = assert!(size_of::<ConfigEntry>() == 24);
 const _: () = assert!(offset_of!(BootServices, handle_protocol) == 152);
 // 0x140 en la especificacion. Es el que esta mas lejos del principio, asi que
 // es el que mas campos opacos tiene delante y el mas facil de correr.
+const _: () = assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
 const _: () = assert!(offset_of!(BootServices, locate_protocol) == 320);
 const _: () = assert!(offset_of!(LoadedImage, device_handle) == 24);
 const _: () = assert!(offset_of!(FileSystem, open_volume) == 8);
@@ -388,10 +396,10 @@ static mut BLOB: [u8; MAX_BLOB] = [0; MAX_BLOB];
 
 /// 32 KiB. Con descriptores de 40 bytes son mas de 800 regiones; QEMU reporta
 /// decenas y una maquina real, cientos.
-const BUFFER_SIZE: usize = 32 * 1024;
+const BUFFER_SIZE: usize = 128 * 1024;
 static mut BUFFER: [u8; BUFFER_SIZE] = [0; BUFFER_SIZE];
 
-const MAX_REGIONS: usize = 512;
+const MAX_REGIONS: usize = 1024;
 static mut REGIONS: [Region; MAX_REGIONS] = [Region::empty(); MAX_REGIONS];
 
 /// `ExitBootServices` se llama una sola vez en la vida de la maquina (D25).
@@ -413,7 +421,7 @@ static mut ALREADY_TAKEN: bool = false;
 /// `image` y `systab` tienen que ser los que el firmware paso a `efi_main`.
 pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Machine {
     if ALREADY_TAKEN {
-        return Machine::mute("ExitBootServices ya se llamo una vez (D25)");
+        return Machine::mute("ExitBootServices was already called once (D25)");
     }
     if systab.is_null() {
         return Machine::mute("the firmware passed a null System Table");
@@ -425,7 +433,7 @@ pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Mach
     }
     let bs = (*systab).boot_services;
     if bs.is_null() {
-        return Machine::mute("el System Table no trae Boot Services");
+        return Machine::mute("the System Table has no Boot Services");
     }
     if (*bs).hdr.signature != BOOT_SERVICES_SIGNATURE {
         return Machine::mute("the Boot Services lack the 'BOOTSERV' signature");
@@ -477,13 +485,13 @@ pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Mach
         let st = ((*bs).get_memory_map)(&mut size, buffer, &mut key, &mut stride, &mut version);
 
         if st == BUFFER_TOO_SMALL {
-            return Machine::mute("the memory map does not fit in 32 KiB");
+            return Machine::mute("the memory map does not fit in 128 KiB");
         }
         if st != SUCCESS {
             return Machine::mute("GetMemoryMap failed");
         }
         if stride < size_of::<Descriptor>() {
-            return Machine::mute("el firmware reporto un descriptor imposible");
+            return Machine::mute("the firmware reported an impossible descriptor");
         }
 
         // Sin nada entremedio: la llave tiene que seguir fresca.
@@ -503,7 +511,7 @@ pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Mach
 
     // Desde aca no se puede llamar a ningun Boot Service. El buffer es memoria
     // nuestra, asi que interpretarlo ahora es seguro.
-    let mut count = normalize(buffer, used_size, descriptor_size);
+    let (mut count, dropped_regions) = normalize(buffer, used_size, descriptor_size);
     count += add_pcie_window(&tables, count);
 
     Machine {
@@ -512,6 +520,7 @@ pub unsafe fn take_machine(image: *mut c_void, systab: *mut SystemTable) -> Mach
         failure: None,
         blob,
         screen,
+        dropped_regions,
     }
 }
 
@@ -668,16 +677,20 @@ unsafe fn find_tables(systab: *mut SystemTable) -> Tables {
 /// # Safety
 ///
 /// `buffer` tiene que traer `size` bytes validos de descriptores.
-unsafe fn normalize(buffer: *const u8, size: usize, stride: usize) -> usize {
+unsafe fn normalize(buffer: *const u8, size: usize, stride: usize) -> (usize, usize) {
     let dest = &raw mut REGIONS as *mut Region;
     let mut n = 0;
+    let mut dropped = 0;
     let mut off = 0;
+    // Se deja lugar para lo que se suma despues: la ventana de PCIe, y los dos
+    // pedazos que salen de partir una region.
+    let room = MAX_REGIONS - 4;
 
     // Se avanza con el `stride` que informo el firmware y NO con el tamano de la
     // estructura: la especificacion permite descriptores mas grandes que los 40
     // bytes de hoy, para poder crecer sin romper a nadie. Asumir 40 es un bug
     // clasico que aparece recien en el firmware que decide crecer.
-    while off + stride <= size && n < MAX_REGIONS {
+    while off + stride <= size {
         let d = buffer.add(off) as *const Descriptor;
 
         let region = Region {
@@ -687,13 +700,15 @@ unsafe fn normalize(buffer: *const u8, size: usize, stride: usize) -> usize {
             caching: caching_of((*d).attributes),
         };
 
-        if region.bytes > 0 {
+        if region.bytes > 0 && n < room {
             dest.add(n).write(region);
             n += 1;
+        } else if region.bytes > 0 {
+            dropped += 1;
         }
         off += stride;
     }
-    n
+    (n, dropped)
 }
 
 /// Los quince tipos de memoria de UEFI, traducidos a lo que le importa a quien
@@ -752,13 +767,15 @@ fn caching_of(attributes: u64) -> Caching {
     const WB: u64 = 0x8;
     /// `EFI_MEMORY_UC`: soporta quedar sin cachear.
     const UC: u64 = 0x1;
-    /// `EFI_MEMORY_WT` y `EFI_MEMORY_WC`: los otros dos que valen como cache.
+    /// `EFI_MEMORY_WT`: tambien es cache.
     const WT: u64 = 0x4;
+    /// `EFI_MEMORY_WC`: junta escrituras, que **no** es cachear. Es lo tipico de
+    /// una pantalla, y cachearla es que los pixeles no lleguen.
     const WC: u64 = 0x2;
 
-    if attributes & (WB | WT | WC) != 0 {
+    if attributes & (WB | WT) != 0 {
         Caching::WriteBack
-    } else if attributes & UC != 0 {
+    } else if attributes & (UC | WC) != 0 {
         Caching::Uncacheable
     } else {
         Caching::Unknown
@@ -796,10 +813,15 @@ unsafe fn load_blob(image: *mut c_void, bs: *mut BootServices) -> Blob {
     let mut file: *mut File = core::ptr::null_mut();
     let opened = ((*root).open)(root, &mut file, BLOB_NAME.as_ptr(), FILE_MODE_READ, 0);
     ((*root).close)(root);
-    if opened != SUCCESS || file.is_null() {
+    if opened == NOT_FOUND {
         // Que no haya no es un fallo: es una maquina sin blob (D20 lo permite
         // explicitamente — borrable e ignorable).
         return Blob::Absent;
+    }
+    if opened != SUCCESS || file.is_null() {
+        // Pero que este y no se deje abrir si lo es. Antes se veia igual que no
+        // haber puesto ninguno.
+        return Blob::Failed("blob.bin could not be opened");
     }
 
     let dest = &raw mut BLOB as *mut u8;
@@ -854,6 +876,8 @@ const GRAPHICS_OUTPUT: Guid = Guid(
 /// Como esta armado un pixel. Solo interesan los dos que son de 32 bits.
 const PIXEL_RGB: u32 = 0;
 const PIXEL_BGR: u32 = 1;
+/// Con una mascara que dice donde va cada color.
+const PIXEL_MASK: u32 = 2;
 
 #[repr(C)]
 struct GraphicsOutput {
@@ -892,12 +916,44 @@ struct ModeInfo {
 ///
 /// `boot` tiene que ser la tabla de Boot Services todavia viva.
 unsafe fn find_screen(boot: &BootServices) -> Option<Screen> {
+    // Puede haber **varias**: una por placa, y a veces una de mentira que junta a
+    // las otras y no tiene memoria propia. La primera que conteste no tiene por
+    // que ser la que sirve, asi que se recorren.
+    const BY_PROTOCOL: u32 = 2;
+    let mut count = 0usize;
+    let mut handles: *mut *mut c_void = core::ptr::null_mut();
+    let status = (boot.locate_handle_buffer)(
+        BY_PROTOCOL,
+        &GRAPHICS_OUTPUT,
+        core::ptr::null_mut(),
+        &mut count,
+        &mut handles,
+    );
+    if status == SUCCESS && !handles.is_null() {
+        for i in 0..count {
+            let mut found: *mut c_void = core::ptr::null_mut();
+            let status = (boot.handle_protocol)(*handles.add(i), &GRAPHICS_OUTPUT, &mut found);
+            if status == SUCCESS {
+                if let Some(s) = usable_screen(found as *const GraphicsOutput) {
+                    return Some(s);
+                }
+            }
+        }
+    }
     let mut found: *mut c_void = core::ptr::null_mut();
     let status = (boot.locate_protocol)(&GRAPHICS_OUTPUT, core::ptr::null_mut(), &mut found);
-    if status != 0 || found.is_null() {
+    if status != SUCCESS {
         return None;
     }
-    let gop = &*(found as *const GraphicsOutput);
+    usable_screen(found as *const GraphicsOutput)
+}
+
+/// Si en esa pantalla se puede escribir directo, y como esta armada.
+unsafe fn usable_screen(gop: *const GraphicsOutput) -> Option<Screen> {
+    if gop.is_null() {
+        return None;
+    }
+    let gop = &*gop;
     if gop.mode.is_null() {
         return None;
     }
@@ -911,7 +967,12 @@ unsafe fn find_screen(boot: &BootServices) -> Option<Screen> {
     // pidan copias de bloques, y esas las hace el firmware, que despues de
     // `ExitBootServices` ya no esta. Decir que no hay pantalla es mejor que
     // entregar una direccion que no se puede tocar (P4).
-    if info.pixel_format != PIXEL_RGB && info.pixel_format != PIXEL_BGR {
+    //
+    // El formato por mascara si tiene. Sirve cuando cada color ocupa ocho bits,
+    // que es lo unico que aca hace falta: se dibuja en blanco sobre negro.
+    let by_mask = info.pixel_format == PIXEL_MASK
+        && info.pixel_bitmask[..3].iter().all(|m| m.count_ones() == 8);
+    if info.pixel_format != PIXEL_RGB && info.pixel_format != PIXEL_BGR && !by_mask {
         return None;
     }
     if mode.framebuffer_base == 0 || info.width == 0 || info.height == 0 {

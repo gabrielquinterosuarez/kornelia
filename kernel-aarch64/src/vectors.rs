@@ -71,6 +71,78 @@ core::arch::global_asm!(
     .balign 0x80
 .endm
 
+// Todo el estado de lo que se interrumpio, en el orden de `Frame` y arriba los
+// registros anchos.
+.macro SAVE_ALL
+    // 34 huecos de 8 bytes: 31 registros, el puntero de pila, ELR y SPSR. Y 33
+    // de 16: los 32 anchos, y el estado de la coma flotante.
+    sub sp, sp, #(34 * 8 + 33 * 16)
+
+    stp x0,  x1,  [sp, #(0 * 8)]
+    stp x2,  x3,  [sp, #(2 * 8)]
+    stp x4,  x5,  [sp, #(4 * 8)]
+    stp x6,  x7,  [sp, #(6 * 8)]
+    stp x8,  x9,  [sp, #(8 * 8)]
+    stp x10, x11, [sp, #(10 * 8)]
+    stp x12, x13, [sp, #(12 * 8)]
+    stp x14, x15, [sp, #(14 * 8)]
+    stp x16, x17, [sp, #(16 * 8)]
+    stp x18, x19, [sp, #(18 * 8)]
+    stp x20, x21, [sp, #(20 * 8)]
+    stp x22, x23, [sp, #(22 * 8)]
+    stp x24, x25, [sp, #(24 * 8)]
+    stp x26, x27, [sp, #(26 * 8)]
+    stp x28, x29, [sp, #(28 * 8)]
+    str x30,      [sp, #(30 * 8)]
+
+    mrs x0, elr_el1
+    mrs x1, spsr_el1
+    stp x0, x1,   [sp, #(32 * 8)]
+
+    // Y el puntero de pila de lo que se interrumpio. Cual es lo dice el bit de
+    // abajo del SPSR: en cero usaba SP_EL0 —el codigo del agente, con privilegio
+    // o sin el— y en uno es esta misma pila, antes de que el marco la bajara.
+    // Mirar los cuatro bits del modo, como antes, le erraba con el codigo `raw`:
+    // informaba la pila del kernel como si fuera la suya.
+    tst  x1, #1
+    mrs  x0, sp_el0
+    add  x2, sp, #(34 * 8 + 33 * 16)
+    csel x0, x0, x2, eq
+    str  x0,      [sp, #(31 * 8)]
+"#,
+    crate::percpu::save_wide!("34 * 8"),
+    r#"
+.endm
+
+.macro RESTORE_ALL
+"#,
+    crate::percpu::restore_wide!("34 * 8"),
+    r#"
+    // El que atendio puede haber cambiado a donde se vuelve.
+    ldp x0, x1,   [sp, #(32 * 8)]
+    msr elr_el1, x0
+    msr spsr_el1, x1
+
+    ldp x0,  x1,  [sp, #(0 * 8)]
+    ldp x2,  x3,  [sp, #(2 * 8)]
+    ldp x4,  x5,  [sp, #(4 * 8)]
+    ldp x6,  x7,  [sp, #(6 * 8)]
+    ldp x8,  x9,  [sp, #(8 * 8)]
+    ldp x10, x11, [sp, #(10 * 8)]
+    ldp x12, x13, [sp, #(12 * 8)]
+    ldp x14, x15, [sp, #(14 * 8)]
+    ldp x16, x17, [sp, #(16 * 8)]
+    ldp x18, x19, [sp, #(18 * 8)]
+    ldp x20, x21, [sp, #(20 * 8)]
+    ldp x22, x23, [sp, #(22 * 8)]
+    ldp x24, x25, [sp, #(24 * 8)]
+    ldp x26, x27, [sp, #(26 * 8)]
+    ldp x28, x29, [sp, #(28 * 8)]
+    ldr x30,      [sp, #(30 * 8)]
+
+    add sp, sp, #(34 * 8 + 33 * 16)
+.endm
+
 // La tabla entera tiene que estar alineada a 2048.
 .balign 2048
 .globl VECTORES
@@ -119,110 +191,72 @@ vec_lower:
     b vec_common
 
 vec_common:
-    // 34 huecos de 8 bytes: 31 registros, el puntero de pila, ELR y SPSR. El
-    // largo es par, que es lo que ARM exige para que la pila quede alineada
-    // a 16.
-    sub sp, sp, #(34 * 8)
-
-    stp x0,  x1,  [sp, #(0 * 8)]
-    stp x2,  x3,  [sp, #(2 * 8)]
-    stp x4,  x5,  [sp, #(4 * 8)]
-    stp x6,  x7,  [sp, #(6 * 8)]
-    stp x8,  x9,  [sp, #(8 * 8)]
-    stp x10, x11, [sp, #(10 * 8)]
-    stp x12, x13, [sp, #(12 * 8)]
-    stp x14, x15, [sp, #(14 * 8)]
-    stp x16, x17, [sp, #(16 * 8)]
-    stp x18, x19, [sp, #(18 * 8)]
-    stp x20, x21, [sp, #(20 * 8)]
-    stp x22, x23, [sp, #(22 * 8)]
-    stp x24, x25, [sp, #(24 * 8)]
-    stp x26, x27, [sp, #(26 * 8)]
-    stp x28, x29, [sp, #(28 * 8)]
-    str x30,      [sp, #(30 * 8)]
-
-    mrs x0, elr_el1
-    mrs x1, spsr_el1
-    stp x0, x1,   [sp, #(32 * 8)]
-
-    // Y el puntero de pila de quien fallo. Cual es depende de donde venia: si
-    // el SPSR dice EL0 es SP_EL0 —el agente corriendo supervisado—, y si no es
-    // este mismo sp, pero antes de que el marco lo bajara.
-    tst  x1, #0xF
-    mrs  x0, sp_el0
-    add  x2, sp, #(34 * 8)
-    csel x0, x0, x2, eq
-    str  x0,      [sp, #(31 * 8)]
-
+    SAVE_ALL
     mov x0, sp
     bl fault_rust
-
-    // El handler puede haber corrido ELR para saltearse la instruccion.
-    ldp x0, x1,   [sp, #(32 * 8)]
-    msr elr_el1, x0
-    msr spsr_el1, x1
-
-    ldp x0,  x1,  [sp, #(0 * 8)]
-    ldp x2,  x3,  [sp, #(2 * 8)]
-    ldp x4,  x5,  [sp, #(4 * 8)]
-    ldp x6,  x7,  [sp, #(6 * 8)]
-    ldp x8,  x9,  [sp, #(8 * 8)]
-    ldp x10, x11, [sp, #(10 * 8)]
-    ldp x12, x13, [sp, #(12 * 8)]
-    ldp x14, x15, [sp, #(14 * 8)]
-    ldp x16, x17, [sp, #(16 * 8)]
-    ldp x18, x19, [sp, #(18 * 8)]
-    ldp x20, x21, [sp, #(20 * 8)]
-    ldp x22, x23, [sp, #(22 * 8)]
-    ldp x24, x25, [sp, #(24 * 8)]
-    ldp x26, x27, [sp, #(26 * 8)]
-    ldp x28, x29, [sp, #(28 * 8)]
-    ldr x30,      [sp, #(30 * 8)]
-
-    add sp, sp, #(34 * 8)
+    RESTORE_ALL
     eret
 
-// Lo que corre cuando suena un timbre. No es un fault: no hay causa que leer ni
-// registros que informar, solo hay que atender y volver.
+// Lo que corre cuando suena un timbre. No es un fault: no hay causa que leer.
 //
-// Se salva lo que la convencion de llamadas permite pisar —x0 a x18 y x30, que
-// es donde `bl` deja la direccion de retorno—. Los demas los salva Rust.
+// Pero guarda **lo mismo** que el camino de los faults, y no solo lo que la
+// convencion de llamadas permite pisar. Por tres razones: si hay que cortar lo
+// que esta corriendo hay que poder contar con que registros quedo; a donde vuelve
+// el `eret` lo dicen dos registros que son **uno solo por nucleo**, y cualquier
+// cosa que pase adentro los cambia; y los registros anchos los usa el compilador
+// para copiar structs, sin que nadie se lo pida.
 vec_irq:
-    sub sp, sp, #(20 * 8)
-    stp x0,  x1,  [sp, #(0 * 8)]
-    stp x2,  x3,  [sp, #(2 * 8)]
-    stp x4,  x5,  [sp, #(4 * 8)]
-    stp x6,  x7,  [sp, #(6 * 8)]
-    stp x8,  x9,  [sp, #(8 * 8)]
-    stp x10, x11, [sp, #(10 * 8)]
-    stp x12, x13, [sp, #(12 * 8)]
-    stp x14, x15, [sp, #(14 * 8)]
-    stp x16, x17, [sp, #(16 * 8)]
-    stp x18, x30, [sp, #(18 * 8)]
-
+    SAVE_ALL
+    mov x0, sp
     bl irq_rust
-
-    ldp x0,  x1,  [sp, #(0 * 8)]
-    ldp x2,  x3,  [sp, #(2 * 8)]
-    ldp x4,  x5,  [sp, #(4 * 8)]
-    ldp x6,  x7,  [sp, #(6 * 8)]
-    ldp x8,  x9,  [sp, #(8 * 8)]
-    ldp x10, x11, [sp, #(10 * 8)]
-    ldp x12, x13, [sp, #(12 * 8)]
-    ldp x14, x15, [sp, #(14 * 8)]
-    ldp x16, x17, [sp, #(16 * 8)]
-    ldp x18, x30, [sp, #(18 * 8)]
-    add sp, sp, #(20 * 8)
+    RESTORE_ALL
     eret
 "#
 );
 
 /// Lo que llama `vec_irq`. El reparto vive en `irq`.
 #[no_mangle]
-extern "C" fn irq_rust() {
+extern "C" fn irq_rust(m: &mut Frame) {
     // SAFETY: corre con los timbres cerrados por el hardware, asi que nadie mas
     // esta adentro del reparto.
-    unsafe { crate::irq::dispatch() }
+    unsafe { crate::irq::dispatch(m) }
+}
+
+/// Le cambia el destino al `eret`: en vez de volver al codigo del agente, vuelve
+/// al punto de recuperacion de `exec`.
+///
+/// Lo usan las dos cosas que sacan a un nucleo de donde estaba: un fault y un
+/// corte.
+pub fn divert(m: &mut Frame) {
+    m.elr = crate::percpu::return_point();
+    // Y con que estado volver. Los cuatro bits de abajo del SPSR son el modo:
+    // 0b0000 es EL0 —el agente corriendo supervisado (D27)— y 0b0100 es EL1
+    // sobre SP_EL0, que es como corre el codigo `raw`. Los dos hay que llevarlos
+    // a 0b0101, EL1 con SP_EL1: la pila del kernel.
+    //
+    // Se pone el campo entero y no se prende un bit: desde EL0 prender el de
+    // abajo daria 0b0001, que no es un modo valido, y el `eret` tomaria el camino
+    // de estado de ejecucion ilegal en vez de volver.
+    m.spsr = (m.spsr & !0xF) | 0b0101;
+}
+
+/// Deja en el bloque los registros con los que quedo lo que se esta cortando.
+///
+/// Sin esto, un `exec` cortado contestaba con los registros con los que habia
+/// **empezado**, como si fueran los del final.
+pub fn save_cut(m: &Frame) {
+    // SAFETY: es el bloque de este nucleo, y quien lo lee es el `exec` que recien
+    // va a seguir cuando esto vuelva.
+    unsafe { (*crate::percpu::block(crate::percpu::slot())).regs = values(m) };
+}
+
+fn values(m: &Frame) -> [u64; REGISTERS.len()] {
+    let mut v = [0; REGISTERS.len()];
+    v[..31].copy_from_slice(&m.x);
+    v[31] = m.sp;
+    v[32] = m.elr;
+    v[33] = m.spsr;
+    v
 }
 
 extern "C" {
@@ -256,10 +290,7 @@ extern "C" fn fault_rust(m: &mut Frame) {
 
     let regs = unsafe {
         let v = &mut (*core::ptr::addr_of_mut!(VALUES))[slot];
-        v[..31].copy_from_slice(&m.x);
-        v[31] = m.sp;
-        v[32] = m.elr;
-        v[33] = m.spsr;
+        *v = values(m);
         &(*core::ptr::addr_of!(VALUES))[slot]
     };
 
@@ -279,16 +310,7 @@ extern "C" fn fault_rust(m: &mut Frame) {
     // dato (P5). Esto es lo que hace que el codigo del agente no pueda matar al
     // kernel.
     if crate::percpu::armed() != 0 {
-        m.elr = crate::percpu::return_point();
-        // Y con que estado volver. Los cuatro bits de abajo del SPSR son el
-        // modo: 0b0000 es EL0 —el agente corriendo supervisado (D27)— y 0b0100
-        // es EL1 sobre SP_EL0, que es como corre el codigo `raw`. Los dos hay
-        // que llevarlos a 0b0101, EL1 con SP_EL1: la pila del kernel.
-        //
-        // Se pone el campo entero y no se prende un bit: desde EL0 prender el
-        // de abajo daria 0b0001, que no es un modo valido, y el `eret` tomaria
-        // el camino de estado de ejecucion ilegal en vez de volver.
-        m.spsr = (m.spsr & !0xF) | 0b0101;
+        divert(m);
         return;
     }
 
@@ -303,7 +325,9 @@ extern "C" fn fault_rust(m: &mut Frame) {
 /// Traduce la clase de excepcion del ESR.
 fn translate(ec: u64) -> Cause {
     match ec {
-        0x00 => Cause::Unknown,
+        // "Razon desconocida" es como la arquitectura llama a una instruccion que
+        // no existe. El numero crudo viaja igual.
+        0x00 => Cause::InvalidOpcode,
         0x0E => Cause::Protection,      // estado de ejecucion ilegal
         0x18 => Cause::InvalidOpcode,   // acceso a un registro de sistema que no toca
         0x20 | 0x21 => Cause::InstructionFetch,
@@ -321,6 +345,12 @@ fn translate(ec: u64) -> Cause {
 ///
 /// Solo desde EL1.
 pub unsafe fn install(slot: usize) -> Result<(), &'static str> {
+    if crate::paging::exception_level() != 1 {
+        // La tabla que se carga aca es la de EL1. Desde otro nivel se escribe sin
+        // queja y no se usa nunca: el primer fault iba a la del firmware.
+        return Err("we are not in EL1");
+    }
+
     // El bloque privado primero: el handler lo lee para saber de quien es el
     // fault, asi que tiene que estar puesto antes de que pueda haber uno.
     crate::percpu::install_block(slot);

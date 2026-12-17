@@ -57,8 +57,8 @@ struct Console {
 ///
 /// # Safety
 ///
-/// El framebuffer tiene que estar mapeado: se llama despues de instalar las
-/// tablas de paginas, no antes.
+/// El framebuffer tiene que estar mapeado. Se llama antes que nada, con las tablas
+/// del firmware todavia puestas, que lo cubren; las nuestras tambien.
 pub unsafe fn adopt(where_it_is: Screen) {
     let columns = where_it_is.width / font::WIDTH as u32;
     let lines = where_it_is.height / font::HEIGHT as u32;
@@ -81,12 +81,6 @@ pub unsafe fn adopt(where_it_is: Screen) {
         console.paint_row(y, PAPER);
     }
     CONSOLE = Some(console);
-}
-
-/// Si hay pantalla donde escribir.
-pub fn present() -> bool {
-    // SAFETY: un solo nucleo escribe el banner, y despues esto no cambia.
-    unsafe { CONSOLE.is_some() }
 }
 
 /// Escribe un byte, el mismo que salio por el cable.

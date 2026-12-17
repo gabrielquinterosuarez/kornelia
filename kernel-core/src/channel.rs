@@ -86,6 +86,12 @@ pub enum Error {
     BadCapacity,
     /// El buzon no entra en la memoria que se reclamo.
     TooSmall,
+    /// Empieza en una direccion que no es multiplo de cuatro. Los indices se
+    /// leen enteros y en orden, y hay maquinas donde un acceso asi desalineado
+    /// es un fault — en el nucleo que sostiene el cordon.
+    Misaligned,
+    /// La maquina rechazo leer ahi.
+    Unreadable,
 }
 
 impl Error {
@@ -95,6 +101,8 @@ impl Error {
             Error::BadVersion => "bad-mailbox-version",
             Error::BadCapacity => "bad-mailbox-capacity",
             Error::TooSmall => "region-too-small",
+            Error::Misaligned => "mailbox-must-be-aligned-to-4",
+            Error::Unreadable => "mailbox-memory-refused",
         }
     }
 }
@@ -116,18 +124,30 @@ unsafe fn field(addr: u64) -> &'static AtomicU32 {
 /// # Safety
 ///
 /// `start..start+bytes` tiene que estar mapeada.
-pub unsafe fn adopt(handle: u64, start: u64, bytes: u64) -> Result<Mailbox, Error> {
+///
+/// `read` lee cuatro bytes y dice si la maquina lo dejo. Va de afuera porque
+/// leer memoria que puede rechazar el acceso es cosa de la arquitectura, y el
+/// agente puede entregar cualquier cosa — hasta los registros de un aparato.
+pub unsafe fn adopt(
+    handle: u64,
+    start: u64,
+    bytes: u64,
+    mut read: impl FnMut(u64) -> Option<u32>,
+) -> Result<Mailbox, Error> {
+    if start % 4 != 0 {
+        return Err(Error::Misaligned);
+    }
     if bytes < HEADER {
         return Err(Error::TooSmall);
     }
-    if field(start + OFF_MAGIC).load(Ordering::Acquire) != MAGIC {
+    if read(start + OFF_MAGIC).ok_or(Error::Unreadable)? != MAGIC {
         return Err(Error::NoMagic);
     }
-    if field(start + OFF_VERSION).load(Ordering::Relaxed) != VERSION {
+    if read(start + OFF_VERSION).ok_or(Error::Unreadable)? != VERSION {
         return Err(Error::BadVersion);
     }
 
-    let capacity = field(start + OFF_CAPACITY).load(Ordering::Relaxed);
+    let capacity = read(start + OFF_CAPACITY).ok_or(Error::Unreadable)?;
     // Potencia de dos para que dar la vuelta sea una mascara y no una division.
     if capacity == 0 || !capacity.is_power_of_two() {
         return Err(Error::BadCapacity);
@@ -189,6 +209,17 @@ impl Mailbox {
         // esta libre. Al reves podria sobreescribirlo antes de que lo leamos.
         tail.store(t.wrapping_add(1), Ordering::Release);
         Some(b)
+    }
+
+    /// Cuantos bytes de respuesta entran ahora.
+    ///
+    /// # Safety
+    ///
+    /// El buzon tiene que seguir mapeado.
+    pub unsafe fn room(&self) -> usize {
+        let head = field(self.base + OFF_RESP_HEAD).load(Ordering::Relaxed);
+        let tail = field(self.base + OFF_RESP_TAIL).load(Ordering::Acquire);
+        self.capacity.saturating_sub(head.wrapping_sub(tail)) as usize
     }
 
     /// Deja un byte de respuesta. `false` si no habia lugar.
@@ -306,4 +337,18 @@ pub fn rang() {
 /// Cuantas veces sono.
 pub fn rings() -> u64 {
     RINGS.load(Ordering::Relaxed)
+}
+
+/// Cuantas respuestas no entraron en el buzon, ni siquiera como error.
+///
+/// Se cuenta y se publica porque quien la esperaba no tiene otra forma de
+/// enterarse: del otro lado se ve igual que un kernel que no contesta (P4).
+static LOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn lose_one() {
+    LOST.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn lost() -> u64 {
+    LOST.load(Ordering::Relaxed)
 }

@@ -41,6 +41,7 @@
 //! maquina que suele tener tres.
 
 use kernel_core::acpi::Iommu;
+use kernel_core::memory::Kind;
 
 // --- Registros, como desplazamiento desde la base --------------------------
 const IDR0: u64 = 0x00;
@@ -101,31 +102,53 @@ const L1_ENTRIES: usize = 1 << (MAX_SID_BITS - SPLIT);
 
 /// Cuantas paginas de 4 KiB hay para repartir entre tablas de streams de nivel 2
 /// y tablas de traduccion. Es el mismo pozo para las dos cosas porque las dos
-/// son paginas: el que primero pida, primero se lleva.
-const POOL: usize = 32;
+/// son paginas: el que primero pida, primero se lleva. Las que se vacian vuelven.
+const POOL: usize = 512;
 
 /// Cuantos comandos y cuantos eventos entran en cada anillo, como potencia de 2.
 const QUEUE_BITS: u32 = 6;
 const QUEUE_ENTRIES: usize = 1 << QUEUE_BITS;
 
-/// El numero de dominio de traduccion. Hay un solo agente (D13), asi que uno
-/// alcanza; lo que no puede ser es cero, que en etapa 2 no identifica nada.
-const VMID: u64 = 1;
+/// Con cuantos dominios se puede trabajar. El dominio es con que nombre recuerda
+/// el silicio las traducciones, y va **uno por aparato**: con el mismo para todos
+/// y tablas distintas, lo que se acordaba de uno servia para otro. El cero no
+/// identifica nada, y ocho bits los tienen todos.
+const MAX_VMID: u64 = 255;
 
-/// Cuantos bits de direccion alcanza un aparato: 64 - 20 = 44, o sea 16 TiB.
+/// Hasta cuantos bits de direccion se le declaran a un aparato: 44, o sea 16 TiB.
+const MAX_BITS: u32 = 44;
+
+/// La forma de las tablas de un aparato, que depende de cuantos bits de direccion
+/// maneja **esta** maquina (P4).
 ///
-/// El numero no es de gusto: el silicio exige que el tamano de entrada de la
-/// etapa 2 **no sea menor** que el de salida, o sea que `T0SZ` no pase de
-/// `64 - OAS`. Pedir menos —39 bits, que alcanzarian de sobra— no se rechaza:
-/// se reinterpreta, y la direccion que pide el aparato se recorta en silencio.
-/// Se comprueba contra el `OAS` que informa la maquina antes de usarlo (P4).
-const S2_T0SZ: u64 = 20;
-/// Empezar el recorrido en el nivel 0, que es lo que corresponde a 44 bits.
-const S2_SL0: u64 = 2;
-/// Cuantos niveles se recorren: del 0 al 3, y el 3 es la hoja de 4 KiB.
-const S2_LEVELS: u32 = 4;
-/// El techo de lo que un aparato puede alcanzar, en bytes.
-const S2_LIMIT: u64 = 1 << (64 - S2_T0SZ);
+/// El tamano de entrada se pide igual al de salida. Uno mas grande no es valido, y
+/// uno mas chico —39 bits, que alcanzarian de sobra— en la maquina de prueba no se
+/// rechazo: se reinterpreto, y la direccion que pedia el aparato se recortaba en
+/// silencio.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Cuantos bits de direccion tiene.
+    bits: u32,
+    /// Cuantos niveles se recorren.
+    levels: u32,
+    /// Cuantas paginas seguidas ocupa la raiz. Con menos de 44 bits no se puede
+    /// arrancar en el nivel de mas arriba: se arranca en el siguiente, con varias
+    /// tablas pegadas.
+    root_pages: usize,
+}
+
+impl Shape {
+    const fn new(bits: u32) -> Self {
+        if bits >= 44 {
+            Self { bits, levels: 4, root_pages: 1 }
+        } else {
+            let extra = bits.saturating_sub(39);
+            Self { bits, levels: 3, root_pages: 1 << extra }
+        }
+    }
+}
+
+static mut SHAPE: Shape = Shape::new(MAX_BITS);
 
 #[repr(C, align(4096))]
 struct Pages([[u64; 512]; POOL]);
@@ -135,7 +158,10 @@ struct Pages([[u64; 512]; POOL]);
 /// memoria reclamable, el agente podria pedir justo las tablas que dicen lo que
 /// puede tocar cada aparato.
 static mut PAGES: Pages = Pages([[0; 512]; POOL]);
-static mut USED: usize = 0;
+/// Cuales estan repartidas, un bit cada una.
+static mut TAKEN: [u64; POOL / 64] = [0; POOL / 64];
+/// Cuantos dominios ya se dieron.
+static mut DOMAINS: u64 = 0;
 
 /// La tabla de streams de nivel 1. El silicio se come los bits de abajo de la
 /// direccion que le demos, asi que tiene que estar alineada a su tamano: 8 KiB.
@@ -205,7 +231,7 @@ unsafe fn barrier() {
 /// para el CPU ya estaba escrita — y el sintoma seria un permiso que no toma.
 ///
 /// El tamano de la linea de cache no se supone: lo dice `CTR_EL0` (P4).
-unsafe fn publish(addr: u64, bytes: usize) {
+pub unsafe fn publish(addr: u64, bytes: usize) {
     let ctr: u64;
     core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
     let line = 4u64 << ((ctr >> 16) & 0xF);
@@ -221,14 +247,34 @@ unsafe fn publish(addr: u64, bytes: usize) {
 
 /// Una pagina en blanco, del pozo.
 unsafe fn take_page() -> Option<u64> {
-    if USED >= POOL {
-        return None;
+    take_pages(1)
+}
+
+/// Varias seguidas, alineadas a su tamano entre todas.
+unsafe fn take_pages(how_many: usize) -> Option<u64> {
+    let taken = &mut *core::ptr::addr_of_mut!(TAKEN);
+    let first = core::ptr::addr_of!(PAGES) as u64;
+    let size = how_many as u64 * 4096;
+    let i = (0..=POOL - how_many).find(|i| {
+        (first + *i as u64 * 4096) % size == 0
+            && (*i..*i + how_many).all(|k| taken[k / 64] & (1 << (k % 64)) == 0)
+    })?;
+    for k in i..i + how_many {
+        taken[k / 64] |= 1 << (k % 64);
     }
-    let p = core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(PAGES)).0[USED]);
-    USED += 1;
-    (*p).fill(0);
-    publish(p as u64, 4096);
-    Some(p as u64)
+    let p = first + i as u64 * 4096;
+    core::ptr::write_bytes(p as *mut u8, 0, size as usize);
+    publish(p, size as usize);
+    Some(p)
+}
+
+/// Devuelve una tabla que quedo vacia. Se puede volver a repartir enseguida
+/// porque quien la suelta invalida todo antes de volver.
+unsafe fn give_page(addr: u64) {
+    let i = ((addr - core::ptr::addr_of!(PAGES) as u64) / 4096) as usize;
+    if i < POOL {
+        (*core::ptr::addr_of_mut!(TAKEN))[i / 64] &= !(1 << (i % 64));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -284,7 +330,7 @@ unsafe fn sync() -> Result<(), &'static str> {
     while read32(CMDQ_CONS) != prod {
         rounds += 1;
         if rounds > 10_000_000 {
-            return Err("el SMMU no termino los comandos");
+            return Err("the SMMU did not finish its commands");
         }
         core::hint::spin_loop();
     }
@@ -293,8 +339,11 @@ unsafe fn sync() -> Result<(), &'static str> {
 
 /// Que se olvide de todo lo que tenia cacheado sobre un aparato.
 unsafe fn invalidate(sid: u32) -> Result<(), &'static str> {
-    push(CMD_CFGI_STE | ((sid as u64) << 32), 1)?;
-    push(CMD_TLBI_S12_VMALL | (VMID << 32), 0)?;
+    // Con el ultimo campo en cero olvida tambien el descriptor de arriba, que
+    // puede haberse armado recien.
+    push(CMD_CFGI_STE | ((sid as u64) << 32), 0)?;
+    let vmid = *entry_for(sid)?.add(2) & 0xFFFF;
+    push(CMD_TLBI_S12_VMALL | (vmid << 32), 0)?;
     sync()
 }
 
@@ -335,12 +384,18 @@ unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
         return Ok(*ste.add(3) & 0x000F_FFFF_FFFF_FFF0);
     }
 
-    let root = take_page().ok_or("no table pages left")?;
+    if DOMAINS >= MAX_VMID {
+        return Err("no iommu domains left");
+    }
+    let shape = SHAPE;
+    let root = take_pages(shape.root_pages).ok_or("no table pages left")?;
+    DOMAINS += 1;
 
     // Como se recorren las tablas: cuantos bits de direccion, en que nivel se
     // empieza, y con que atributos las lee el propio SMMU.
-    let vtcr = S2_T0SZ
-        | (S2_SL0 << 6)
+    let vtcr = (64 - shape.bits as u64)
+        // En que nivel se empieza: 2 es el de mas arriba, 1 el siguiente.
+        | ((shape.levels as u64 - 2) << 6)
         | (1 << 8)      // lee las tablas cacheando
         | (1 << 10)
         | (3 << 12)     // y compartidas con los nucleos
@@ -349,7 +404,7 @@ unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
     // Primero el resto de la entrada y despues la palabra que la hace valer: al
     // reves, el silicio podria mirarla a medio escribir.
     *ste.add(1) = 1 << 44; // que la compartibilidad la ponga quien pide
-    *ste.add(2) = VMID
+    *ste.add(2) = DOMAINS
         | (vtcr << 32)
         | (1 << 51)  // direcciones de 64 bits
         | (1 << 54)  // recorridos de tabla protegidos
@@ -381,41 +436,73 @@ const SHAREABLE: u64 = 0b11 << 8;
 const S2AP_RW: u64 = 0b11 << 6;
 /// Memoria normal, cacheable de los dos lados.
 const MEMATTR: u64 = 0b1111 << 2;
+/// Registros de otro aparato: sin cachear y en orden. Es lo que hace falta para
+/// que un aparato interrumpa escribiendo en el controlador de interrupciones.
+const MEMATTR_DEVICE: u64 = 0b0001 << 2;
 
-/// Mapea un rango en las tablas de un aparato, de a 4 KiB.
+/// Mapea un rango en las tablas de un aparato, de a 4 KiB, o lo saca.
 ///
-/// El grano fino es a proposito: el agente declara un rango y **eso** es lo que
-/// el aparato alcanza. Redondear para arriba seria entregarle memoria que no
-/// pidio, que es justo lo que D8 viene a evitar.
-unsafe fn map(root: u64, start: u64, bytes: u64, allow: bool) -> Result<(), &'static str> {
-    let first = start & !0xFFF;
+/// El rango viene en paginas enteras: lo exige `dma.allow`, porque el permiso no
+/// se puede decir mas fino.
+///
+/// Si falla por la mitad, lo que se alcanzo a poner queda puesto: el que llama lo
+/// saca pidiendo lo contrario.
+unsafe fn map(
+    root: u64,
+    start: u64,
+    bytes: u64,
+    allow: bool,
+    attributes: u64,
+) -> Result<(), &'static str> {
+    let levels = SHAPE.levels as usize;
     let last = (start + bytes - 1) & !0xFFF;
-
-    let mut addr = first;
+    let mut addr = start & !0xFFF;
     loop {
+        // Por donde se bajo, para poder devolver las tablas que queden vacias.
+        let mut path = [core::ptr::null_mut::<u64>(); 4];
         let mut table = root;
-        // Los niveles de arriba son indices, y el ultimo es la hoja.
-        for level in (1..S2_LEVELS).rev() {
-            let index = ((addr >> (12 + 9 * level)) & 0x1FF) as usize;
-            let slot = (table as *mut u64).add(index);
+        let mut missing = false;
+        // Los niveles de arriba son indices, y el ultimo es la hoja. El de la raiz
+        // puede tener mas de 512 entradas, si son varias tablas pegadas.
+        for level in (1..levels).rev() {
+            let mask = if level == levels - 1 { u64::MAX } else { 0x1FF };
+            let slot = (table as *mut u64).add(((addr >> (12 + 9 * level)) & mask) as usize);
             if *slot & 1 == 0 {
                 if !allow {
-                    // No estaba mapeado: sacarlo no cuesta nada.
-                    return Ok(());
+                    missing = true;
+                    break;
                 }
                 let next = take_page().ok_or("no table pages left")?;
                 *slot = next | IS_TABLE;
                 publish(slot as u64, 8);
             }
+            path[level] = slot;
             table = *slot & 0x000F_FFFF_FFFF_F000;
         }
-        let index = ((addr >> 12) & 0x1FF) as usize;
-        let leaf = (table as *mut u64).add(index);
-        // Identity map: el aparato ve las mismas direcciones que el agente
-        // (D12), asi que no hay un segundo sistema de coordenadas al escribir un
-        // driver.
-        *leaf = if allow { addr | IS_TABLE | AF | SHAREABLE | S2AP_RW | MEMATTR } else { 0 };
-        publish(leaf as u64, 8);
+        // Al sacar, si no estaba no hay nada que hacer **en esta pagina**. Las
+        // que siguen pueden estar: antes se cortaba aca.
+        if !missing {
+            let leaf = (table as *mut u64).add(((addr >> 12) & 0x1FF) as usize);
+            // Identity map: el aparato ve las mismas direcciones que el agente
+            // (D12), asi que no hay un segundo sistema de coordenadas al escribir
+            // un driver.
+            *leaf = if allow { addr | IS_TABLE | AF | SHAREABLE | S2AP_RW | attributes } else { 0 };
+            publish(leaf as u64, 8);
+
+            // Y las tablas que quedaron sin nada vuelven al pozo. Se mira al
+            // terminar cada una, no con cada pagina.
+            if !allow && (addr == last || (addr >> 12) & 0x1FF == 0x1FF) {
+                for level in 1..levels {
+                    let below = *path[level] & 0x000F_FFFF_FFFF_F000;
+                    if (*(below as *const [u64; 512])).iter().any(|e| *e != 0) {
+                        break;
+                    }
+                    *path[level] = 0;
+                    publish(path[level] as u64, 8);
+                    give_page(below);
+                }
+            }
+        }
 
         if addr == last {
             break;
@@ -436,10 +523,13 @@ unsafe fn map(root: u64, start: u64, bytes: u64, allow: bool) -> Result<(), &'st
 unsafe fn commit(cr0: u32) -> Result<(), &'static str> {
     write32(CR0, cr0);
     let mut rounds = 0;
-    while read32(CR0ACK) & cr0 != cr0 {
+    // Los bits enteros, y no "que esten los que pedi": pidiendo apagar todo, eso
+    // se cumple solo, y se le cambiaban las tablas a un SMMU todavia prendido.
+    let mask = CR0_SMMUEN | CR0_EVENTQEN | CR0_CMDQEN;
+    while read32(CR0ACK) & mask != cr0 & mask {
         rounds += 1;
         if rounds > 1_000_000 {
-            return Err("el SMMU no confirmo el encendido");
+            return Err("the SMMU did not confirm its new state");
         }
         core::hint::spin_loop();
     }
@@ -465,7 +555,7 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
     // anduvo (P4).
     let idr0 = read32(IDR0);
     if idr0 & 1 == 0 {
-        return Err("este SMMU no traduce en etapa 2");
+        return Err("this SMMU has no stage 2 translation");
     }
     if (idr0 >> 27) & 0b11 == 0 {
         return Err("this SMMU has no two-level stream table");
@@ -477,13 +567,9 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
     if SID_BITS <= SPLIT || CMDQ_BITS < 2 || EVENTQ_BITS < 2 {
         return Err("this SMMU is smaller than what the kernel knows how to build");
     }
-    // Cuantos bits de direccion fisica maneja: 0 son 32, 1 son 36, 2 son 40,
-    // 3 son 42, 4 son 44. Tienen que ser al menos los 44 que se le declaran:
-    // el silicio no acepta una entrada mas chica que su salida.
-    let oas = (read32(IDR5) & 0b111) as u64;
-    if oas < 4 {
-        return Err("este SMMU direcciona menos de lo que el kernel le declara");
-    }
+    // Cuantos bits de direccion fisica maneja, y con eso la forma de las tablas.
+    const WIDTHS: [u32; 8] = [32, 36, 40, 42, 44, 48, 52, 56];
+    SHAPE = Shape::new(WIDTHS[(read32(IDR5) & 0b111) as usize].min(MAX_BITS));
 
     // Apagado para configurarlo, y sin errores viejos colgando: el firmware
     // pudo haberlo usado para leer el disco.
@@ -492,7 +578,9 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
     // Como lee el silicio las tablas y los anillos: cacheando y compartido con
     // los nucleos, que es lo que corresponde a memoria normal del kernel.
     write32(CR1, (3 << 10) | (1 << 8) | (1 << 6) | (3 << 4) | (1 << 2) | 1);
-    write32(CR2, 0);
+    // Que anote tambien al aparato que no tiene entrada. Es el caso de **todos**
+    // al principio, y sin esto su DMA se niega sin dejar rastro.
+    write32(CR2, 1 << 1);
 
     // Alineada a mano a su propio tamano: ver el comentario de `StreamL1`.
     let size = (L1_ENTRIES * 8) as u64;
@@ -534,7 +622,6 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
 /// El rango tiene que estar mapeado. Lo que el aparato haga adentro es asunto
 /// del agente (P2).
 pub unsafe fn set_access(
-    hw: &Iommu,
     device: u32,
     start: u64,
     bytes: u64,
@@ -543,20 +630,28 @@ pub unsafe fn set_access(
     if bytes == 0 {
         return Err("an empty range cannot be declared");
     }
-    if start.saturating_add(bytes) > S2_LIMIT {
+    if !ENABLED {
+        return Err("the SMMU is not on");
+    }
+    if start.checked_add(bytes).is_none_or(|end| end > 1 << SHAPE.bits) {
         return Err("the device cannot reach addresses that high");
     }
-    BASE = hw.base;
-    if !ENABLED {
-        return Err("el SMMU no esta encendido");
-    }
 
-    let oas = (read32(IDR5) & 0b111) as u64;
+    // Si lo que hay ahi son registros y no memoria, se llega de otra forma.
+    let claim = kernel_core::claims::all().find(|c| c.start <= start && start < c.end());
+    let attributes = match claim.map(|c| c.kind) {
+        Some(Kind::Mmio | Kind::Unreported) => MEMATTR_DEVICE,
+        _ => MEMATTR,
+    };
+
+    let oas = (read32(IDR5) & 0b111).min(5) as u64;
     let root = tables_for(device, oas)?;
-    map(root, start, bytes, allow)?;
+    let mapped = map(root, start, bytes, allow, attributes);
     // Y que se olvide de lo que tenia cacheado: sin esto, el silicio se acuerda
-    // de haber negado esa direccion y la sigue negando.
-    invalidate(device)
+    // de haber negado esa direccion y la sigue negando. Aunque haya fallado por la
+    // mitad: lo que se alcanzo a cambiar, cambio.
+    invalidate(device)?;
+    mapped
 }
 
 /// Cuantos accesos nego el silicio: la parte de P5 que le toca al hardware.

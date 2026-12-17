@@ -49,6 +49,11 @@ const PROP: u32 = 3;
 const NOP: u32 = 4;
 const END: u32 = 9;
 
+/// Cuantos apodos de nodo se recuerdan, y cuantos puertos serie: hace falta
+/// tenerlos a todos para poder elegir el que el arbol dice que es la consola.
+const MAX_ALIASES: usize = 32;
+const MAX_SERIALS: usize = 16;
+
 /// Hasta cuantos nodos de profundidad se recorre.
 ///
 /// El arbol de una maquina real tiene cuatro o cinco niveles. El tope existe
@@ -144,6 +149,16 @@ struct Node {
     compatible: Option<(u64, u32)>,
     /// Su `interrupts`, si lo tiene.
     interrupts: Option<(u64, u32)>,
+    /// Como se ve desde afuera lo que hay adentro de este nodo. Ausente quiere
+    /// decir que no se ve.
+    ranges: Option<(u64, u32)>,
+    /// El arbol lo describe y a la vez dice que no esta para usar.
+    disabled: bool,
+    /// El rango de interrupciones de un frame de MSI, si el arbol lo dice.
+    msi_base: u32,
+    msi_count: u32,
+    /// Su nombre, para poder buscarlo por ruta.
+    name: (u64, u32),
     /// Si el nodo se llama como uno que nos interesa por el nombre y no por la
     /// clase — `cpu@1`, `psci`.
     kind: Kind,
@@ -154,6 +169,66 @@ enum Kind {
     Other,
     Cpu,
     Psci,
+    Chosen,
+    Aliases,
+}
+
+impl Node {
+    const fn blank() -> Self {
+        Self {
+            address_cells: 2,
+            size_cells: 1,
+            reg: None,
+            compatible: None,
+            interrupts: None,
+            ranges: None,
+            disabled: false,
+            msi_base: 0,
+            msi_count: 0,
+            name: (0, 0),
+            kind: Kind::Other,
+        }
+    }
+}
+
+/// Lleva una direccion de adentro de un bus a como la ve el CPU.
+///
+/// **No son la misma.** Cada bus puede ver el mundo corrido, y su nodo dice como
+/// en `ranges`: vacio es "igual", con contenido es una lista de tramos, y sin la
+/// propiedad es que desde afuera no se llega. En una Raspberry Pi el puerto serie
+/// figura en una direccion que para el CPU es memoria comun.
+///
+/// `above` son los nodos desde la raiz hasta el bus donde esta el aparato.
+unsafe fn seen_by_cpu(above: &[Node], mut at: u64) -> Option<u64> {
+    // La raiz es lo que ve el CPU, y ahi se termina. Esta en el uno: el cero es
+    // lo que hay antes de abrirla.
+    for level in (2..above.len()).rev() {
+        let bus = &above[level];
+        let outer = &above[level - 1];
+        let (list, len) = bus.ranges?;
+        if len == 0 {
+            continue;
+        }
+        let (child, parent, size) = (bus.address_cells, outer.address_cells, bus.size_cells);
+        let entry = (child + parent + size) as u64 * 4;
+        if entry == 0 {
+            return None;
+        }
+        let moved = (0..len as u64 / entry).find_map(|i| {
+            let e = list + i * entry;
+            // Con mas de dos celdas la direccion lleva adelante otras cosas —en
+            // PCI, de que espacio es—; las dos de abajo son el numero.
+            let low = |at: u64, cells: u32| {
+                cells_at(at + cells.saturating_sub(2) as u64 * 4, cells.min(2))
+            };
+            let from = low(e, child);
+            let to = low(e + child as u64 * 4, parent);
+            let bytes = low(e + (child + parent) as u64 * 4, size);
+            at.checked_sub(from).filter(|d| *d < bytes).map(|d| to + d)
+        });
+        at = moved?;
+    }
+    Some(at)
 }
 
 /// Recorre el arbol y arma lo mismo que arma `acpi::read`.
@@ -177,19 +252,13 @@ pub unsafe fn read(blob: u64) -> Hardware {
 
     // La raiz define las unidades por omision. Dos celdas es lo habitual, pero
     // se lee del arbol apenas aparezca.
-    let mut stack = [Node {
-        address_cells: 2,
-        size_cells: 1,
-        reg: None,
-        compatible: None,
-        interrupts: None,
-        kind: Kind::Other,
-    }; MAX_DEPTH];
+    let mut stack = [Node::blank(); MAX_DEPTH];
     let mut depth = 0usize;
 
     let mut n_cpus = 0usize;
     let mut n_names = 0usize;
-    let mut gic_version = 0u32;
+    let mut seen = Seen::new();
+    crate::acpi::forget_dropped();
 
     let mut at = struct_at;
     let end = struct_at + struct_len;
@@ -214,18 +283,22 @@ pub unsafe fn read(blob: u64) -> Hardware {
                 at += (len + 4) & !3;
 
                 if depth + 1 >= MAX_DEPTH {
-                    return hw;
+                    // Lo leido hasta aca vale: se corta el recorrido, no se tira.
+                    break;
                 }
-                // Hereda del padre, que es lo que manda el formato.
+                // Las unidades arrancan como las del padre. El formato manda dos
+                // y una si el nodo no dice nada; heredar es lo que hace Linux, y
+                // hay arboles que cuentan con eso.
                 let parent = stack[depth];
                 depth += 1;
                 stack[depth] = Node {
                     address_cells: parent.address_cells,
                     size_cells: parent.size_cells,
-                    reg: None,
-                    compatible: None,
-                    interrupts: None,
+                    // Lo que cuelga de algo apagado esta apagado.
+                    disabled: parent.disabled,
+                    name: (name_at, len as u32),
                     kind: name_kind(name_at, len),
+                    ..Node::blank()
                 };
 
                 if n_names < MAX_NAMES && len > 0 {
@@ -248,8 +321,9 @@ pub unsafe fn read(blob: u64) -> Hardware {
                 // que tiene `compatible` **y** `reg`, que pueden venir en
                 // cualquier orden.
                 let node = stack[depth];
-                let parent = stack[depth - 1];
-                interpret(&node, &parent, &mut hw, &mut n_cpus, &mut gic_version);
+                if !node.disabled {
+                    interpret(&node, &stack[..depth], &mut hw, &mut n_cpus, &mut seen);
+                }
                 depth -= 1;
             }
 
@@ -263,7 +337,22 @@ pub unsafe fn read(blob: u64) -> Hardware {
                 at = value + ((len as u64 + 3) & !3);
 
                 let node = &mut stack[depth];
-                if named(strings_at, name_off, "#address-cells") && len >= 4 {
+                if node.kind == Kind::Aliases {
+                    if seen.n_aliases < MAX_ALIASES {
+                        seen.aliases[seen.n_aliases] = (strings_at + name_off as u64, value, len);
+                        seen.n_aliases += 1;
+                    }
+                } else if node.kind == Kind::Chosen && named(strings_at, name_off, "stdout-path") {
+                    seen.console = (value, len);
+                } else if named(strings_at, name_off, "ranges") {
+                    node.ranges = Some((value, len));
+                } else if named(strings_at, name_off, "status") {
+                    node.disabled |= !matches(value, len, "okay") && !matches(value, len, "ok");
+                } else if named(strings_at, name_off, "arm,msi-base-spi") && len >= 4 {
+                    node.msi_base = be32(value);
+                } else if named(strings_at, name_off, "arm,msi-num-spis") && len >= 4 {
+                    node.msi_count = be32(value);
+                } else if named(strings_at, name_off, "#address-cells") && len >= 4 {
                     node.address_cells = be32(value);
                 } else if named(strings_at, name_off, "#size-cells") && len >= 4 {
                     node.size_cells = be32(value);
@@ -286,10 +375,83 @@ pub unsafe fn read(blob: u64) -> Hardware {
     hw.cpus = core::slice::from_raw_parts(core::ptr::addr_of!(CPUS) as *const Cpu, n_cpus);
     hw.signatures =
         core::slice::from_raw_parts(core::ptr::addr_of!(NAMES) as *const [u8; 4], n_names);
-    if let Some(i) = hw.interrupts.as_mut() {
-        i.version = gic_version;
-    }
+    hw.serial = seen.the_console();
+    hw.iommu = Iommu::from_units("smmuv3", 0, seen.smmus[..seen.n_smmus].iter().copied());
     hw
+}
+
+/// Lo que hay que haber visto entero para poder decidir.
+struct Seen {
+    /// Cada puerto serie, con el nombre de su nodo.
+    serials: [(Option<Serial>, (u64, u32)); MAX_SERIALS],
+    n_serials: usize,
+    smmus: [u64; crate::acpi::MAX_IOMMUS],
+    n_smmus: usize,
+    /// Nombre del apodo, y la ruta que abrevia.
+    aliases: [(u64, u64, u32); MAX_ALIASES],
+    n_aliases: usize,
+    /// `stdout-path`: cual es la consola, segun el arbol.
+    console: (u64, u32),
+}
+
+impl Seen {
+    const fn new() -> Self {
+        Self {
+            serials: [(None, (0, 0)); MAX_SERIALS],
+            n_serials: 0,
+            smmus: [0; crate::acpi::MAX_IOMMUS],
+            n_smmus: 0,
+            aliases: [(0, 0, 0); MAX_ALIASES],
+            n_aliases: 0,
+            console: (0, 0),
+        }
+    }
+
+    /// El puerto serie que el arbol dice que es la consola, o el primero si no
+    /// dice nada. Antes era el ultimo que apareciera, aunque estuviera apagado.
+    unsafe fn the_console(&self) -> Option<Serial> {
+        let all = &self.serials[..self.n_serials];
+        self.named_console()
+            .and_then(|want| all.iter().find(|(_, name)| same(*name, want)))
+            .or(all.first())
+            .and_then(|(s, _)| *s)
+    }
+
+    /// El nombre del nodo de la consola. `stdout-path` es una ruta o un apodo, y
+    /// puede traer atras de un `:` a que velocidad va.
+    unsafe fn named_console(&self) -> Option<(u64, u32)> {
+        let (at, len) = self.console;
+        if len == 0 {
+            return None;
+        }
+        let path = until(at, len, b":\0");
+        if byte(path, 0) == b'/' {
+            return Some(last_component(path));
+        }
+        self.aliases[..self.n_aliases]
+            .iter()
+            .find(|(name, _, _)| same(until(*name, 64, b"\0"), path))
+            .map(|(_, at, len)| last_component(until(*at, *len, b"\0")))
+    }
+}
+
+unsafe fn byte((at, _): (u64, u32), i: u32) -> u8 {
+    core::ptr::read_volatile((at + i as u64) as *const u8)
+}
+
+/// El pedazo de un texto hasta el primero de esos bytes.
+unsafe fn until(at: u64, len: u32, stop: &[u8]) -> (u64, u32) {
+    let n = (0..len).find(|i| stop.contains(&byte((at, len), *i))).unwrap_or(len);
+    (at, n)
+}
+
+unsafe fn last_component(path: (u64, u32)) -> (u64, u32) {
+    let start = (0..path.1).rev().find(|i| byte(path, *i) == b'/').map_or(0, |i| i + 1);
+    (path.0 + start as u64, path.1 - start)
+}
+
+unsafe fn same(a: (u64, u32), b: (u64, u32)) -> bool {
+    a.1 == b.1 && (0..a.1).all(|i| byte(a, i) == byte(b, i))
 }
 
 /// Los nodos que se reconocen por el nombre y no por la clase.
@@ -310,6 +472,10 @@ unsafe fn name_kind(at: u64, len: u64) -> Kind {
         Kind::Cpu
     } else if starts("psci") {
         Kind::Psci
+    } else if len == 6 && starts("chosen") {
+        Kind::Chosen
+    } else if len == 7 && starts("aliases") {
+        Kind::Aliases
     } else {
         Kind::Other
     }
@@ -318,16 +484,19 @@ unsafe fn name_kind(at: u64, len: u64) -> Kind {
 /// Traduce un nodo ya completo a lo que el kernel entiende.
 unsafe fn interpret(
     node: &Node,
-    parent: &Node,
+    above: &[Node],
     hw: &mut Hardware,
     n_cpus: &mut usize,
-    gic_version: &mut u32,
+    seen: &mut Seen,
 ) {
+    let parent = &above[above.len() - 1];
     // Un nucleo. Su `reg` es el numero con el que la maquina lo nombra, que en
     // aarch64 es el MPIDR — lo mismo que hace falta para arrancarlo con PSCI.
     if node.kind == Kind::Cpu {
         if let Some((at, len)) = node.reg {
-            if len >= 4 && *n_cpus < MAX_CPUS {
+            if len >= 4 && *n_cpus >= MAX_CPUS {
+                crate::acpi::note_dropped(crate::acpi::Kind::Cpu);
+            } else if len >= 4 {
                 let id = cells_at(at, parent.address_cells);
                 (&mut *core::ptr::addr_of_mut!(CPUS))[*n_cpus] =
                     Cpu { id, uid: *n_cpus as u32, enabled: true };
@@ -346,11 +515,15 @@ unsafe fn interpret(
         if matches(c_at, c_len, want) {
             if let Some((at, len)) = node.reg {
                 let cells = parent.address_cells + parent.size_cells;
-                let address = cells_at(at, parent.address_cells);
-                // El segundo rango: en GICv2 es la interfaz de CPU, en GICv3 el
-                // redistribuidor. Solo si el `reg` trae los dos.
-                let second = if len as u32 >= cells * 8 {
-                    cells_at(at + (cells as u64) * 4, parent.address_cells)
+                let Some(address) = seen_by_cpu(above, cells_at(at, parent.address_cells)) else {
+                    return;
+                };
+                // El segundo rango: en GICv2 es la interfaz de CPU. En GICv3 es
+                // **otra cosa**, el redistribuidor, y hablarle como si fuera la
+                // interfaz dejaba al kernel dormido para siempre.
+                let second = if version == 2 && len >= cells * 8 {
+                    seen_by_cpu(above, cells_at(at + (cells as u64) * 4, parent.address_cells))
+                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -360,20 +533,39 @@ unsafe fn interpret(
                     version,
                     cpu_interface: second,
                 });
-                *gic_version = version;
             }
             return;
         }
+    }
+
+    // Por donde un aparato interrumpe escribiendo en memoria.
+    if matches(c_at, c_len, "arm,gic-v2m-frame") {
+        if let Some((at, _)) = node.reg {
+            if let Some(base) = seen_by_cpu(above, cells_at(at, parent.address_cells)) {
+                hw.msi = Some(crate::acpi::MsiFrame {
+                    base,
+                    spi_base: node.msi_base,
+                    spi_count: node.msi_count,
+                });
+            }
+        }
+        return;
     }
 
     // El puerto serie. Con esto el kernel deja de creerle a la direccion
     // horneada tambien en una placa sin ACPI (deuda 2).
     if matches(c_at, c_len, "arm,pl011") {
         if let Some((at, _)) = node.reg {
-            hw.serial = Some(Serial {
-                address: cells_at(at, parent.address_cells),
-                gsi: node.interrupts.map(|(i, l)| spi_of(i, l)).unwrap_or(0),
-            });
+            let address = seen_by_cpu(above, cells_at(at, parent.address_cells));
+            if let Some(address) = address.filter(|_| seen.n_serials < MAX_SERIALS) {
+                let serial = Serial {
+                    address,
+                    gsi: node.interrupts.map(|(i, l)| spi_of(i, l)).unwrap_or(0),
+                    pl011: true,
+                };
+                seen.serials[seen.n_serials] = (Some(serial), node.name);
+                seen.n_serials += 1;
+            }
         }
         return;
     }
@@ -381,7 +573,13 @@ unsafe fn interpret(
     // Donde se configura PCIe. El `reg` del nodo es la ventana ECAM.
     if matches(c_at, c_len, "pci-host-ecam-generic") {
         if let Some((at, _)) = node.reg {
-            let base = cells_at(at, parent.address_cells);
+            if hw.pcie.is_some() {
+                crate::acpi::note_dropped(crate::acpi::Kind::PcieSegment);
+                return;
+            }
+            let Some(base) = seen_by_cpu(above, cells_at(at, parent.address_cells)) else {
+                return;
+            };
             let size = cells_at(at + (parent.address_cells as u64) * 4, parent.size_cells);
             // Cada bus ocupa 1 MiB de espacio de configuracion. La cuenta va en
             // 64 bits hasta el final: 256 buses no entran en el byte donde se
@@ -401,11 +599,14 @@ unsafe fn interpret(
     // El IOMMU (D8).
     if matches(c_at, c_len, "arm,smmu-v3") {
         if let Some((at, _)) = node.reg {
-            hw.iommu = Some(Iommu {
-                kind: "smmuv3",
-                base: cells_at(at, parent.address_cells),
-                address_width: 0,
-            });
+            if let Some(base) = seen_by_cpu(above, cells_at(at, parent.address_cells)) {
+                if seen.n_smmus < seen.smmus.len() {
+                    seen.smmus[seen.n_smmus] = base;
+                    seen.n_smmus += 1;
+                } else {
+                    crate::acpi::note_dropped(crate::acpi::Kind::Iommu);
+                }
+            }
         }
     }
 }
