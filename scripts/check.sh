@@ -454,7 +454,9 @@ else
     for arch in x86_64 aarch64; do
         if ! ./scripts/build-blob.sh "$arch" >/dev/null 2>&1; then
             bad "$arch: no se pudo compilar blob/"
-            ./scripts/build-blob.sh "$arch" 2>&1 | grep -E 'error' | head -5
+            # Nunca hace fallar: sin el `|| true`, un motivo que no diga "error"
+            # mataba el porton aca y tapaba todo lo que sigue.
+            { ./scripts/build-blob.sh "$arch" 2>&1 || true; } | tail -n 5
             continue
         fi
         # El programa que va a buscar. Lo escribe el cliente en el disco, asi que
