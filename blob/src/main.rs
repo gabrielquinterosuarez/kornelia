@@ -36,20 +36,10 @@ mod nvme;
 
 use core::panic::PanicInfo;
 
-/// Lo que deja cuando todo salio bien. Un numero reconocible: si aparece, corrio
-/// **este** codigo y no lo que hubiera en esa memoria.
-const OK: u64 = 0xB10B;
-/// Lo que deja si su propia direccion no tiene sentido. Distinguirlo de `OK`
-/// importa: significa que el acuerdo de entrada cambio, y eso no se ve como una
-/// falla — se ve como un blob que no hace nada.
+/// Lo que deja si su propia direccion no tiene sentido. Distinguirlo importa:
+/// significa que el acuerdo de entrada cambio, y eso no se ve como una falla — se
+/// ve como un blob que no hace nada.
 const BAD_ENTRY: u64 = 0xBADE;
-/// Lo que deja si el pedido no entro en su buffer. No deberia pasar nunca: el
-/// pedido es fijo y el buffer se eligio para el. Vale distinguirlo igual, porque
-/// si algun dia el pedido crece el sintoma seria "el kernel no contesto".
-const BAD_REQUEST: u64 = 0xBADC;
-/// Y lo que deja si el kernel no contesto nada.
-const NO_ANSWER: u64 = 0xBAD5;
-
 /// Lo que deja si la maquina no informa donde se configura PCIe.
 const NO_PCIE: u64 = 0xBADB;
 /// Y lo que deja si recorrio el bus y no habia ningun NVMe.
@@ -99,45 +89,80 @@ pub extern "C" fn blob_entry(base: u64) -> ! {
     run(base)
 }
 
-/// Recorre el bus y devuelve el `bdf` del primer NVMe que encuentre.
+/// Recorre PCIe y devuelve el primer NVMe: como lo nombra el bus, y donde estan
+/// sus registros.
 ///
-/// El `bdf` es como el bus lo nombra —bus, dispositivo y funcion, todo junto—, y
-/// es lo que hay que decirle al kernel para declararle DMA.
-fn find_nvme(k: &mut kernel::Session, ecam: u64) -> Option<u64> {
-    let cfg = k.claim_at(ecam, BUS_WINDOW)?;
-    let mut found = None;
+/// **No alcanza con mirar el primer bus.** En una maquina de verdad el disco suele
+/// colgar de un puente, en un bus propio, y en el cero no hay ninguno. Se empieza
+/// por el primero y cada puente que aparece suma el que tiene del otro lado.
+fn find_nvme(k: &mut kernel::Session, pcie: &kernel::Bus) -> Option<(u64, u64)> {
+    // Que buses falta mirar, un bit cada uno. Cuatro numeros y no un arreglo: son
+    // 256 bits, y poner un arreglo en cero puede terminar en un `memset`, que en
+    // un blob no existe.
+    let (mut b0, mut b1, mut b2, mut b3) = (0u64, 0u64, 0u64, 0u64);
+    let mark = |words: (&mut u64, &mut u64, &mut u64, &mut u64), bus: u64| {
+        let bit = 1u64 << (bus % 64);
+        match bus / 64 {
+            0 => *words.0 |= bit,
+            1 => *words.1 |= bit,
+            2 => *words.2 |= bit,
+            _ => *words.3 |= bit,
+        }
+    };
+    mark((&mut b0, &mut b1, &mut b2, &mut b3), pcie.first);
 
-    for device in 0..32u64 {
-        let at = device << 15;
-        // Un lugar vacio del bus se lee como todos unos: no hay nadie que
-        // conteste y el bus devuelve eso en vez de fallar.
-        let who = match k.read_u32(cfg.handle, at) {
-            Some(v) => v,
-            None => continue,
+    let mut bus = pcie.first;
+    while bus <= pcie.last {
+        let word = match bus / 64 {
+            0 => b0,
+            1 => b1,
+            2 => b2,
+            _ => b3,
         };
-        if who == 0xFFFF_FFFF || who == 0 {
+        if word & (1 << (bus % 64)) == 0 {
+            bus += 1;
             continue;
         }
-        let class = match k.read_u32(cfg.handle, at + 8) {
-            Some(v) => v,
-            None => continue,
-        };
-        // El byte de abajo es la revision; los tres de arriba, la clase.
-        if (class >> 8) != NVME_CLASS {
-            continue;
-        }
+        let cfg = k.claim_at(pcie.base + (bus - pcie.first) * BUS_WINDOW, BUS_WINDOW)?;
+        let mut slot = 0u64; // dispositivo y funcion juntos
+        while slot < 256 {
+            let at = slot << 12;
+            // Un lugar vacio del bus se lee como todos unos: no hay nadie que
+            // conteste y el bus devuelve eso en vez de fallar.
+            let who = k.read_u32(cfg.handle, at).unwrap_or(0xFFFF_FFFF);
+            if who == 0xFFFF_FFFF || who == 0 {
+                // Sin la funcion cero no hay ninguna de las otras.
+                slot += if slot % 8 == 0 { 8 } else { 1 };
+                continue;
+            }
+            let class = k.read_u32(cfg.handle, at + 8).unwrap_or(0) >> 8;
+            let header = k.read_u32(cfg.handle, at + 12).unwrap_or(0) >> 16;
 
-        // Que responda a accesos de memoria y que pueda ser maestro del bus: sin
-        // lo segundo no puede leer sus propias colas, que viven en RAM.
-        k.write_u16(cfg.handle, at + 4, 0x0006);
-        found = Some(device << 3);
-        break;
+            if class == NVME_CLASS {
+                // Que responda a accesos de memoria y que pueda ser maestro del
+                // bus: sin lo segundo no puede leer sus propias colas, que viven
+                // en RAM.
+                k.write_u16(cfg.handle, at + 4, 0x0006);
+                let window = bar0(k, cfg.handle, at);
+                k.release(cfg.handle);
+                return Some((bus << 8 | slot, window?));
+            }
+            if header & 0x7F == 1 {
+                // Un puente: del otro lado hay un bus, y su numero lo dice el.
+                let next = k.read_u32(cfg.handle, at + 0x18).unwrap_or(0) >> 8 & 0xFF;
+                if next as u64 > bus {
+                    mark((&mut b0, &mut b1, &mut b2, &mut b3), next as u64);
+                }
+            }
+            // El bit 7 del encabezado dice si tiene mas funciones.
+            slot += if slot % 8 == 0 && header & 0x80 == 0 { 8 } else { 1 };
+        }
+        // La ventana de configuracion se devuelve siempre: encontrar o no
+        // encontrar no cambia que se la habia pedido prestada.
+        k.release(cfg.handle);
+        bus += 1;
     }
-
-    // La ventana de configuracion se devuelve siempre: encontrar o no encontrar
-    // no cambia que se la habia pedido prestada.
-    k.release(cfg.handle);
-    found
+    None
 }
 
 /// Donde tiene sus registros el aparato: su primer BAR.
@@ -145,13 +170,10 @@ fn find_nvme(k: &mut kernel::Session, ecam: u64) -> Option<u64> {
 /// Un BAR de 64 bits ocupa **dos** ranuras —los bits 2:1 en `10` dicen que la
 /// mitad de arriba esta en la siguiente— y leer solo la primera da una direccion
 /// truncada, que es peor que ninguna.
-fn bar0(k: &mut kernel::Session, ecam: u64, bdf: u64) -> Option<u64> {
-    let cfg = k.claim_at(ecam, BUS_WINDOW)?;
-    let at = (bdf >> 3) << 15;
-    let low = k.read_u32(cfg.handle, at + 0x10)?;
+fn bar0(k: &mut kernel::Session, cfg: u64, at: u64) -> Option<u64> {
+    let low = k.read_u32(cfg, at + 0x10)?;
     let wide = (low & 0x6) == 0x4;
-    let high = if wide { k.read_u32(cfg.handle, at + 0x14)? } else { 0 };
-    k.release(cfg.handle);
+    let high = if wide { k.read_u32(cfg, at + 0x14)? } else { 0 };
     Some(((high as u64) << 32) | ((low & !0xF) as u64))
 }
 
@@ -164,56 +186,57 @@ fn run(base: u64) -> ! {
     }
 
     let mut k = kernel::Session::new();
+    k.learn_the_clock();
 
     // Lo primero que necesita cualquier driver: donde preguntarle al bus. El
     // kernel publica la ventana de configuracion, no lo que hay conectado (D4).
-    let Some(ecam) = k.pcie_base() else {
+    let Some(pcie) = k.pcie() else {
         gate::finish(NO_PCIE);
     };
-
-    let Some(bdf) = find_nvme(&mut k, ecam) else {
+    let Some((bdf, window)) = find_nvme(&mut k, &pcie) else {
         gate::finish(NO_DISK);
     };
-
-    // Donde estan sus registros. Se vuelve a mirar el bus porque `find_nvme`
-    // devolvio la ventana de configuracion antes de salir: lo que se toma se
-    // devuelve, y despues se pide de nuevo lo que haga falta.
-    let Some(window) = bar0(&mut k, ecam, bdf) else {
-        gate::finish(NO_DISK);
-    };
-
     let Some(mut disk) = nvme::Nvme::start(&mut k, bdf, window) else {
         gate::finish(NO_START);
     };
 
-    let Some(ns) = disk.namespace(&mut k, 1) else {
-        gate::finish(NO_SIZE);
-    };
-
-    if disk.data_queue(&mut k).is_none() {
-        gate::finish(NO_QUEUE);
-    }
-
     // Y aca el blob deja de ser una demostracion y es **el cargador de D19**:
-    // trae del disco un programa que no estaba en la particion, comprueba que
-    // llego entero, y salta.
-    let Some(payload) = disk.load(&mut k, &ns) else {
-        gate::finish(NO_PAYLOAD);
-    };
+    // trae del disco un programa que no estaba en la particion y comprueba que
+    // llego entero.
+    let loaded = fetch(&mut k, &mut disk);
 
-    // Se lo llama como una funcion y se devuelve lo que deje. Puede volver
-    // porque corre con el mismo privilegio que el blob y en su misma pila: es
-    // codigo del agente llamando a codigo del agente, que es exactamente lo que
-    // D20 dice que es el blob.
-    //
-    // SAFETY: la direccion salio de la cabecera, cae adentro de lo que se
-    // reclamo, y la suma dio bien. Si igual estuviera mal, el fault vuelve como
-    // dato y el arranque sigue (P5).
-    let program: extern "C" fn() -> u64 = unsafe { core::mem::transmute(payload.entry) };
-    let left = program();
+    // El disco se apaga y se devuelve todo lo que se le habia reclamado, haya
+    // salido bien o no. El que venga despues —el agente, por el cable— se
+    // encontraba los registros del disco tomados por alguien que ya no existia.
+    disk.stop(&mut k);
 
-    let _ = (ns.block_bytes, payload.bytes);
-    gate::finish(left);
+    match loaded {
+        Err(why) => gate::finish(why),
+        Ok(payload) => {
+            gate::make_runnable(payload.start, payload.bytes);
+            // Se lo llama como una funcion y se devuelve lo que deje. Puede
+            // volver porque corre con el mismo privilegio que el blob y en su
+            // misma pila: es codigo del agente llamando a codigo del agente, que
+            // es exactamente lo que D20 dice que es el blob.
+            //
+            // **Su memoria no se devuelve.** Lo que cargo puede haber dejado algo
+            // funcionando ahi —un handler, un trabajo en otro nucleo— y eso no lo
+            // sabe el cargador.
+            //
+            // SAFETY: la direccion salio de la cabecera, cae adentro de lo que se
+            // reclamo, y la suma dio bien. Si igual estuviera mal, el fault vuelve
+            // como dato y el arranque sigue (P5).
+            let program: extern "C" fn() -> u64 = unsafe { core::mem::transmute(payload.entry) };
+            gate::finish(program())
+        }
+    }
+}
+
+/// Del disco a la memoria. Si no se puede, con que valor contarlo.
+fn fetch(k: &mut kernel::Session, disk: &mut nvme::Nvme) -> Result<nvme::Payload, u64> {
+    let ns = disk.namespace(k, 1).ok_or(NO_SIZE)?;
+    disk.data_queue(k).ok_or(NO_QUEUE)?;
+    disk.load(k, &ns).ok_or(NO_PAYLOAD)
 }
 
 /// Un panic no puede contar nada —no hay por donde—, asi que sale por la misma

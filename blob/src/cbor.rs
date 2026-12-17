@@ -1,12 +1,9 @@
 //! Lo justo de CBOR para armar un pedido (D6).
 //!
 //! El protocolo del kernel es CBOR y nunca JSON, porque por ahi viajan codigo
-//! maquina y volcados. Del lado del blob hace falta **escribirlo**, no leerlo:
-//! los pedidos los arma el, y de la respuesta le alcanza con saber cuanto
-//! ocupa — quien la interpreta de verdad es el agente del otro lado del cable.
-//!
-//! Por eso esto es un escritor y no un codec. Todo lo que un pedido necesita son
-//! cuatro formas: un arreglo, un mapa, un entero y un texto.
+//! maquina y volcados. El blob arma sus pedidos con el `Writer` y saca de cada
+//! respuesta lo que necesita con el `Reader`, que busca una clave y la lee. No es
+//! un codec entero: son las formas que los once verbos usan.
 
 /// Arma un mensaje CBOR.
 ///

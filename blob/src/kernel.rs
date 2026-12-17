@@ -25,9 +25,20 @@ pub struct Claim {
     pub start: u64,
 }
 
+/// Donde se configura PCIe, y que buses cubre.
+pub struct Bus {
+    /// La direccion del primero. Cada uno ocupa un MiB.
+    pub base: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
 /// El canal del blob hacia el kernel.
 pub struct Session {
     next_id: u64,
+    /// Cuantas veces por segundo sube el contador de la maquina. Cero si no lo
+    /// dice.
+    hz: u64,
     /// Sin inicializar **a proposito**: lo llena el kernel. Ponerlo en cero
     /// haria que el compilador llame a `memset`, que es una entrada en la GOT, y
     /// eso en un blob no puede existir (ver `blob.ld`).
@@ -36,7 +47,43 @@ pub struct Session {
 
 impl Session {
     pub fn new() -> Self {
-        Self { next_id: 0x0B10, reply: core::mem::MaybeUninit::uninit() }
+        Self { next_id: 0x0B10, hz: 0, reply: core::mem::MaybeUninit::uninit() }
+    }
+
+    /// Averigua a que ritmo sube el reloj, para poder esperar en tiempo.
+    ///
+    /// Va aparte de `new` y no adentro: si `new` usara lo que esta armando y
+    /// despues lo devolviera, el compilador lo copiaria con un `memcpy`, que en un
+    /// blob no puede existir (ver `blob.ld`).
+    pub fn learn_the_clock(&mut self) {
+        self.hz = self.clock_hz().unwrap_or(0);
+    }
+
+    /// A que ritmo sube el contador. El contador lo lee el blob solo, que es una
+    /// instruccion; el ritmo lo sabe el kernel.
+    fn clock_hz(&mut self) -> Option<u64> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("describe");
+        w.map(1);
+        w.text("what");
+        w.array(1);
+        w.text("clock");
+        let mut r = self.send(w.done()?)?;
+        r.find("clock")?;
+        r.find("hz")?;
+        r.uint()
+    }
+
+    /// Cuanto es esperar esos milisegundos.
+    ///
+    /// En tiempo y no en vueltas: las mismas vueltas son un segundo en una maquina
+    /// y veinte milisegundos en otra, y un disco que sale de dormir no entiende de
+    /// vueltas.
+    pub fn patience(&self, ms: u64) -> Patience {
+        Patience { until: gate::ticks() + self.hz / 1000 * ms, timed: self.hz != 0, spins: 0 }
     }
 
     /// Un identificador distinto para cada pedido. El kernel lo devuelve tal
@@ -79,7 +126,7 @@ impl Session {
     ///
     /// El kernel publica **donde preguntar**, no que hay conectado: quien
     /// recorre el bus es el agente (D4, P4).
-    pub fn pcie_base(&mut self) -> Option<u64> {
+    pub fn pcie(&mut self) -> Option<Bus> {
         let id = self.id();
         let mut w = Writer::<REQUEST_ROOM>::new();
         w.array(3);
@@ -91,8 +138,15 @@ impl Session {
         w.text("pcie");
         let mut r = self.send(w.done()?)?;
         r.find("pcie")?;
-        r.find("base")?;
-        r.uint()
+        // Tres busquedas sobre el mismo mapa, cada una desde el principio: `find`
+        // avanza, y en que orden vienen no es asunto de quien lee.
+        let map = r.rest();
+        let look = |name: &str| {
+            let mut r = Reader::new(map);
+            r.find(name)?;
+            r.uint()
+        };
+        Some(Bus { base: look("base")?, first: look("bus_start")?, last: look("bus_end")? })
     }
 
     /// Reclama un rango exacto de direcciones. Asi se pide MMIO.
@@ -255,5 +309,26 @@ impl Session {
         w.text("handle");
         w.uint(handle);
         self.send(w.done()?).map(|_| ())
+    }
+}
+
+/// Una espera que se termina.
+pub struct Patience {
+    until: u64,
+    timed: bool,
+    spins: u32,
+}
+
+impl Patience {
+    /// Si ya se espero lo que se iba a esperar.
+    pub fn is_over(&mut self) -> bool {
+        self.spins = self.spins.wrapping_add(1);
+        if self.timed {
+            gate::ticks() >= self.until
+        } else {
+            // La maquina que no dice a que ritmo sube su reloj: un tope
+            // cualquiera, para no quedarse para siempre.
+            self.spins > 200_000_000
+        }
     }
 }

@@ -29,9 +29,9 @@
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn service(req: *const u8, len: usize, out: *mut u8, cap: usize) -> usize {
     let used: u64;
-    // La ventanilla del kernel guarda `r10` y `r11` y devuelve el resultado en
-    // `rax`, pero **no** guarda los cuatro de los argumentos: la ABI los deja en
-    // manos del que llama, asi que se declaran como pisados.
+    // La ventanilla devuelve el resultado en `rax` y deja el resto como estaba.
+    // Los cuatro de los argumentos se declaran pisados igual: es lo que dice la
+    // ABI, y no cuesta nada no depender de mas.
     core::arch::asm!(
         "int 0x81",
         inlateout("rcx") req as u64 => _,
@@ -82,5 +82,56 @@ pub fn finish(value: u64) -> ! {
             in("x0") value,
             options(noreturn),
         )
+    }
+}
+
+/// El contador de la maquina. Leerlo no pide privilegio.
+#[cfg(target_arch = "x86_64")]
+pub fn ticks() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe {
+        core::arch::asm!("lfence", "rdtsc", out("eax") low, out("edx") high,
+                         options(nomem, nostack))
+    };
+    (high as u64) << 32 | low as u64
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn ticks() -> u64 {
+    let t: u64;
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) t, options(nomem, nostack))
+    };
+    t
+}
+
+/// Deja ese rango listo para **ejecutarse**.
+///
+/// Lo que trajo el disco llego como datos, y hay maquinas donde el camino de
+/// instrucciones no mira donde miran los datos: saltar sin esto es ejecutar lo
+/// que habia antes en esa memoria. En x86_64 el hardware lo resuelve solo.
+#[cfg(target_arch = "x86_64")]
+pub fn make_runnable(_start: u64, _bytes: u64) {}
+
+#[cfg(target_arch = "aarch64")]
+pub fn make_runnable(start: u64, bytes: u64) {
+    let ctr: u64;
+    // SAFETY: el rango es memoria propia, y estas instrucciones no la cambian.
+    unsafe {
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+        let data = 4u64 << ((ctr >> 16) & 0xF);
+        let code = 4u64 << (ctr & 0xF);
+        let mut at = start & !(data - 1);
+        while at < start + bytes {
+            core::arch::asm!("dc cvau, {}", in(reg) at, options(nostack));
+            at += data;
+        }
+        core::arch::asm!("dsb ish", options(nostack));
+        let mut at = start & !(code - 1);
+        while at < start + bytes {
+            core::arch::asm!("ic ivau, {}", in(reg) at, options(nostack));
+            at += code;
+        }
+        core::arch::asm!("dsb ish", "isb", options(nostack));
     }
 }
