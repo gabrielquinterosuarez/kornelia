@@ -109,7 +109,9 @@ exec qemu-system-x86_64 \
     `# D8: el IOMMU va encendido por defecto. Y el aparato 'edu' es un motor de` \
     `# DMA que se maneja con cuatro escrituras: es lo que permite comprobar que` \
     `# el IOMMU bloquea de verdad, en vez de creerle al kernel.` \
-    -device intel-iommu \
+    `# IOMMU_BITS=39 la deja con tres niveles de tablas en vez de cuatro. Hay` \
+    `# maquinas asi, y es como la arma por omision el QEMU de otras distros.` \
+    -device intel-iommu,aw-bits="${IOMMU_BITS:-48}" \
     `# dma_mask: sin esto el aparato recorta la direccion de DMA a 28 bits, en` \
     `# silencio. Aca no se notaba —la RAM arranca en cero y el buffer del agente` \
     `# cae abajo de 256 MiB— pero en aarch64, donde la RAM arranca en 1 GiB,` \
@@ -120,7 +122,11 @@ exec qemu-system-x86_64 \
     `# el blob entra en 256 KiB y el payload no tiene por que. Va vacio salvo que` \
     `# PAYLOAD= diga con que llenarlo, y se crea solo la primera vez.` \
     -drive file="$DISK",if=none,id=payload,format=raw \
-    -device nvme,serial=kornelia,drive=payload \
+    `# Y cuelga de un puente, en un bus propio, que es donde suele estar en una` \
+    `# maquina de verdad: con el disco en el bus cero nadie notaba que el` \
+    `# cargador no miraba ningun otro.` \
+    -device pcie-root-port,id=behind,chassis=1 \
+    -device nvme,serial=kornelia,drive=payload,bus=behind \
     `# La placa de red, que es lo que le falta al agente para dejar de depender` \
     `# del cordon (D5). Va FORZADA y la MISMA que en aarch64, a proposito.` \
     `#` \

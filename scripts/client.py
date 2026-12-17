@@ -162,11 +162,46 @@ def read_until_marker(proc, timeout, show, cancel_blob=False):
     return buf
 
 
+class KernelDied(Exception):
+    """El kernel dejo de hablar el protocolo y empezo a escribir texto."""
+
+
+class WrongAnswer(Exception):
+    """Llego la respuesta de otro pedido."""
+
+
+def last_words(proc, buf):
+    """Junta lo que el kernel esta diciendo, hasta que se calla.
+
+    Despues del marcador lo unico que sale como texto es el reporte de un fault
+    del propio kernel, que es lo ultimo que dice. Leido como CBOR es un numero
+    suelto, y la falla se veia como un error de Python.
+    """
+    while select.select([proc.stdout], [], [], 1.0)[0]:
+        chunk = proc.stdout.read(1)
+        if not chunk:
+            break
+        buf += chunk
+    return " | ".join(x.strip() for x in buf.decode("ascii", "replace").splitlines() if x.strip())
+
+
 def ask(proc, message, timeout):
-    """Manda un pedido y espera una respuesta completa."""
+    """Manda un pedido y espera una respuesta completa.
+
+    Comprueba que la respuesta sea **de este pedido**. Sin eso, una que llega
+    tarde —despues de que una prueba se canso de esperarla— se lee como la del
+    siguiente, y de ahi en mas todas las pruebas miran la respuesta de otra.
+    """
     proc.stdin.write(enc(message))
     proc.stdin.flush()
+    value, raw = read_answer(proc, timeout)
+    if value[0] != message[0]:
+        raise WrongAnswer(f"se pidio {message[:2]} y llego la respuesta {value}")
+    return value, raw
 
+
+def read_answer(proc, timeout):
+    """Espera una respuesta completa, sea del pedido que sea."""
     buf = b""
     while True:
         ready, _, _ = select.select([proc.stdout], [], [], timeout)
@@ -176,6 +211,9 @@ def ask(proc, message, timeout):
         if not chunk:
             raise EOFError("QEMU se cerro")
         buf += chunk
+        # Toda respuesta es un arreglo de tres. Cualquier otra cosa es texto.
+        if buf[0] != 0x83:
+            raise KernelDied(last_words(proc, buf))
         try:
             value, end = dec(buf)
             return value, buf[:end]
@@ -250,7 +288,7 @@ def test_memory(proc, timeout):
     if ok or e.get("error") != "out-of-bounds":
         failures.append("dejo leer fuera del reclamo")
 
-    # 5. La memoria del kernel no se entrega.
+    # 5. Lo que ya esta reclamado no se entrega otra vez.
     ok, e = ask_verb(5, "mem.claim", {"at": start, "bytes": 4096})
     if ok or e.get("error") != "already-claimed":
         failures.append("dejo reclamar dos veces lo mismo")
@@ -280,6 +318,10 @@ def test_memory(proc, timeout):
             if mmio["caching"] == "write-back":
                 failures.append("los registros de un aparato vinieron cacheables")
             ask_verb(11, "release", {"handle": mmio["handle"]})
+        else:
+            failures.append(f"no se pudo mirar un registro para comparar: {mmio}")
+    else:
+        failures.append("la maquina no informa PCIe, y las de prueba tienen")
 
     print()
     if failures:
@@ -900,7 +942,10 @@ class Asm:
         leeria basura. x86 lo da casi siempre y ARM no, que es justo la razon
         por la que este proyecto compila las dos (D22).
         """
-        code = b"\x0f\xae\xf0" if self.arch == "x86_64" else (0xD5033BBF).to_bytes(4, "little")
+        # En ARM, la que **espera** y llega hasta los aparatos (`dsb sy`): lo que
+        # viene despues puede ser un timbre, que no es una lectura de memoria, y
+        # una barrera que solo ordene memoria no lo frena.
+        code = b"\x0f\xae\xf0" if self.arch == "x86_64" else (0xD5033F9F).to_bytes(4, "little")
         self._put(len(code), lambda l, a, c=code: c)
 
     def ret(self):
@@ -1110,8 +1155,8 @@ def test_msi(proc, timeout, arch):
     # El kernel elige el numero: el agente no tiene como saber cual esta libre.
     ok, r = ask_verb(173, "irq.install", {"handle": h, "msi": True})
     if not ok:
-        print(f"  esta maquina no ofrece interrupciones por escritura: {r}")
-        return 0
+        print(f"  FALLA: esta maquina no ofrece interrupciones por escritura: {r}")
+        return 1
     writes = r["trigger"]
     print(f"  el kernel eligio la interrupcion {r['interrupt']}")
     print(f"  y se dispara escribiendo: {[(hex(a), hex(v), w) for a, v, w in writes]}")
@@ -1144,8 +1189,8 @@ def test_msi(proc, timeout, arch):
     # Y ahora el aparato. Se lo busca en el bus, como haria el agente.
     ok, d = ask_verb(174, "describe", {"what": ["pcie"]})
     if not ok or not d["pcie"]:
-        print("  la maquina no informa PCIe")
-        return 0
+        print("  FALLA: la maquina no informa PCIe")
+        return 1
     ok, cfg = ask_verb(175, "mem.claim", {"at": d["pcie"]["base"], "bytes": 1 << 20})
     if not ok:
         print(f"  no se pudo mirar el bus: {cfg}")
@@ -1158,8 +1203,8 @@ def test_msi(proc, timeout, arch):
             slot = off
             break
     if slot is None:
-        print("  no hay un aparato con MSI en este bus")
-        return 0
+        print("  FALLA: no hay un aparato con MSI en este bus")
+        return 1
 
     # Su registro de MSI. En el aparato `edu` la capacidad arranca en 0x40:
     # control en 0x42, direccion en 0x44, dato en 0x4c.
@@ -1203,8 +1248,8 @@ def test_msi(proc, timeout, arch):
     ask_verb(186, "mem.write", {"handle": prog["handle"], "bytes": code})
     core = core_for_raw(ask_verb, 187)
     if core is None:
-        print("  no hay un nucleo donde tocar el aparato")
-        return 0
+        print("  FALLA: no hay un nucleo donde tocar el aparato")
+        return 1
     ok, r = ask_verb(188, "exec", {"handle": prog["handle"], "mode": "raw", "core": core})
     if not ok or r.get("faulted"):
         failures.append(f"el codigo que toca el aparato fallo: {r}")
@@ -1254,8 +1299,8 @@ def test_deadline(proc, timeout, arch):
 
     ok, d = ask_verb(160, "describe", {"what": ["exec"]})
     if not ok or not d["exec"].get("deadline"):
-        print("  esta maquina no puede hacer cumplir un plazo")
-        return 0
+        print("  FALLA: esta maquina no puede hacer cumplir un plazo")
+        return 1
     print("  la maquina dice que se puede declarar un plazo")
     # Como se vuelve de `supervised` lo publica la maquina, no se hornea (P4).
     back = d["exec"]["return"]
@@ -1566,6 +1611,8 @@ def test_permission(proc, timeout, arch):
             failures.append("al soltarla no se le saco el permiso")
         else:
             print("    y al soltarla vuelve a ser del kernel")
+    else:
+        failures.append(f"no se pudo volver a reclamar para ver el permiso: {v}")
 
     print()
     if failures:
@@ -1586,6 +1633,7 @@ SUPERVISED = {
         # cli — apagar las interrupciones. En anillo 0 se lleva el cordon
         # umbilical puesto; en anillo 3 es proteccion general.
         "privilegiada": bytes([0xFA]),
+        "cause": "protection",
         "register": "rax",
     },
     "aarch64": {
@@ -1593,9 +1641,385 @@ SUPERVISED = {
         "ok": bytes([0xC0, 0xFD, 0x9F, 0xD2, 0x00, 0x18, 0xA0, 0xF2]),
         # msr daifset, #2 — lo mismo, del otro lado.
         "privilegiada": bytes([0xDF, 0x42, 0x03, 0xD5]),
+        "cause": "invalid-opcode",
         "register": "x0",
     },
 }
+
+
+def load_from(arch, addr):
+    """Leer ocho bytes de esa direccion, y nada mas."""
+    if arch == "x86_64":
+        # mov rax, addr ; mov rax, [rax]
+        return b"\x48\xb8" + addr.to_bytes(8, "little") + b"\x48\x8b\x00"
+    # mov x0, addr ; ldr x0, [x0]
+    return mov_reg_imm64(0, addr) + (0xF9400000).to_bytes(4, "little")
+
+
+def test_errors(proc, timeout, arch):
+    """Todo lo que un agente puede pedir mal, y que cada error vuelva con su nombre.
+
+    Un error es parte del protocolo igual que una respuesta: el agente decide
+    con el. Los que nadie provocaba nunca podian haber dejado de andar sin que
+    se notara.
+    """
+    failures = []
+    n = 2000
+
+    def verb(name, **args):
+        nonlocal n
+        n += 1
+        resp, _ = ask(proc, [n, name, args], timeout)
+        return resp[1], resp[2]
+
+    def refused(label, expected, name, **args):
+        ok, r = verb(name, **args)
+        got = r.get("error") if not ok else f"lo acepto: {r}"
+        print(f"  {label:<44} {got}")
+        if ok or expected not in got:
+            failures.append(f"{label}: se esperaba '{expected}' y vino '{got}'")
+
+    def malformed(label, raw, expected):
+        proc.stdin.write(raw)
+        proc.stdin.flush()
+        resp, _ = read_answer(proc, timeout)
+        print(f"  {label:<44} {resp[2].get('error')}")
+        if resp[1] or expected not in resp[2].get("error", ""):
+            failures.append(f"{label}: se esperaba '{expected}' y vino {resp}")
+
+    refused("un verbo que no existe", "unknown verb", "nada")
+    refused("una seccion que no existe", "unknown section", "describe", what=["nada"])
+    malformed("bytes que no son CBOR", b"\xff", "malformed cbor")
+    malformed("CBOR que no es un pedido", enc([1, 2]), "request must be")
+
+    ok, c = verb("mem.claim", bytes=8192, align=4096)
+    h = c["handle"]
+    refused("reclamar cero bytes", "empty-request", "mem.claim", bytes=0)
+    refused("una alineacion que no es potencia de dos", "align-not-power-of-two",
+            "mem.claim", bytes=16, align=3)
+    refused("reclamar sin tamano", "needs bytes", "mem.claim")
+    refused("leer de mas de una vez", "read too large", "mem.read", handle=h, len=1 << 20)
+    refused("un ancho que no existe", "width must be", "mem.read", handle=h, len=3, width=3)
+    refused("un largo que no cierra con el ancho", "multiple of width",
+            "mem.read", handle=h, len=6, width=4)
+    refused("una direccion sin alinear al ancho", "aligned to width",
+            "mem.read", handle=h, off=2, len=4, width=4)
+    refused("escribir afuera del reclamo", "out-of-bounds",
+            "mem.write", handle=h, off=8190, bytes=b"abcd")
+    refused("correr desde afuera del reclamo", "out-of-bounds",
+            "exec", handle=h, off=8192, mode="supervised")
+    refused("correr sin decir con que privilegio", "needs mode", "exec", handle=h)
+    refused("soltar algo que no existe", "no-such-handle", "release", handle=1 << 40)
+    refused("permitir DMA sobre algo que no existe", "no-such-handle",
+            "dma.allow", device=8, handle=1 << 40)
+
+    # La memoria del kernel no se entrega, y el mapa dice cual es.
+    ok, m = verb("describe", what=["memory"])
+    kernels = [x for x in m["memory"] if x[2] == "kernel"]
+    if not kernels:
+        failures.append("el mapa no dice cual es la memoria del kernel")
+    else:
+        refused("la memoria del kernel", "is-kernel-memory",
+                "mem.claim", at=kernels[0][0], bytes=4096)
+
+    # `below` es para los aparatos que no llegan a toda la memoria: lo que se
+    # entrega tiene que **terminar** abajo del tope.
+    lowest = min(x[0] for x in m["memory"] if x[2] == "free" and x[1] >= 1 << 20)
+    cap = lowest + (1 << 20)
+    ok, low = verb("mem.claim", bytes=4096, align=4096, below=cap)
+    if not ok or low["start"] + low["bytes"] > cap:
+        failures.append(f"no respeto el tope de {cap:#x}: {low}")
+    else:
+        print(f"  por debajo de {cap:#x} entrego {low['start']:#x}")
+        verb("release", handle=low["handle"])
+    refused("un tope donde no entra nada", "no-room", "mem.claim", bytes=4096, below=2048)
+
+    # El buzon mal armado, de las cuatro formas.
+    import struct
+    ch = verb("describe", what=["channel"])[1]["channel"]
+    L = ch["layout"]
+    for label, expected, magic, version, capacity in (
+        ("un buzon sin firma", "no-mailbox-magic", 0, ch["version"], 64),
+        ("un buzon de otra version", "bad-mailbox-version", ch["magic"], 99, 64),
+        ("un buzon de capacidad imposible", "bad-mailbox-capacity", ch["magic"], ch["version"], 63),
+        ("un buzon que no entra en su memoria", "region-too-small", ch["magic"], ch["version"], 8192),
+    ):
+        head = bytearray(L["rings"])
+        struct.pack_into("<I", head, L["magic"], magic)
+        struct.pack_into("<I", head, L["version"], version)
+        struct.pack_into("<I", head, L["capacity"], capacity)
+        verb("mem.write", handle=h, bytes=bytes(head))
+        refused(label, expected, "listen", handle=h)
+
+    # `irq.install_raw`: el agente pone todo, incluido el aviso de "ya atendi".
+    # En aarch64 no hay un camino mas crudo que el comun y la maquina lo dice.
+    if arch == "aarch64":
+        refused("un handler crudo donde no lo hay", "no-raw-path",
+                "irq.install_raw", handle=h, interrupt=40)
+    else:
+        apic = verb("describe", what=["interrupts"])[1]["interrupts"]["address"]
+        flag = c["start"] + 4096
+        code = (b"\x50"                                            # push rax
+                + b"\x48\xb8" + flag.to_bytes(8, "little")         # mov rax, flag
+                + b"\xc6\x00\x2a"                                  # mov byte [rax], 42
+                + b"\x48\xb8" + (apic + 0xB0).to_bytes(8, "little")  # mov rax, EOI
+                + b"\xc7\x00\x00\x00\x00\x00"                     # mov dword [rax], 0
+                + b"\x58\x48\xcf")                                 # pop rax ; iretq
+        verb("mem.write", handle=h, bytes=code)
+        verb("mem.write", handle=h, off=4096, bytes=b"\x00")
+        ok, r = verb("irq.install_raw", handle=h, msi=True)
+        core = core_for_raw(lambda _, v, a: verb(v, **a))
+        if not ok or core is None:
+            failures.append(f"no se pudo instalar un handler crudo: {r}")
+        else:
+            ok, p = verb("mem.claim", bytes=4096, align=4096)
+            verb("mem.write", handle=p["handle"], bytes=emit_writes(arch, r["trigger"]))
+            # Dos veces: si el handler crudo no avisara bien que termino, la
+            # segunda no entraria nunca.
+            for _ in range(2):
+                verb("mem.write", handle=h, off=4096, bytes=b"\x00")
+                verb("exec", handle=p["handle"], mode="raw", core=core)
+                for _ in range(10):
+                    verb("describe")
+                got = verb("mem.read", handle=h, off=4096, len=1)[1]["bytes"]
+            print(f"  un handler crudo deja su marca: {got.hex()}")
+            if got != b"\x2a":
+                failures.append("el handler crudo no corrio dos veces")
+            verb("release", handle=p["handle"])
+
+    verb("release", handle=h)
+    print()
+    if failures:
+        for f in failures:
+            print(f"  FALLA: {f}")
+        return 1
+    print("  errores: ok")
+    return 0
+
+
+# Codigo sin privilegio que, con dos o tres instrucciones comunes, dejaba muda la
+# maquina. Cada uno pisa algo que el kernel daba por sentado al volver a entrar.
+HOSTILE = {
+    "x86_64": (
+        # mov eax, 0x23 ; mov gs, ax — el registro por el que el kernel encontraba
+        # lo suyo.
+        ("cambia el registro GS", "b8230000008ee8", None),
+        # pushfq ; or qword [rsp], 0x100 ; popfq ; nop — un fault por instruccion,
+        # tambien adentro del kernel.
+        ("se pone en paso a paso", "9c48810c24000100009d90", "unknown"),
+        # std — las copias de memoria del kernel, para atras.
+        ("da vuelta las copias", "fd", None),
+        # lo mismo con el bit 14, y despues una instruccion que no existe — rompia
+        # el `exec` siguiente y no el propio.
+        ("se dice tarea anidada y falla", "9c48810c24004000009d0f0b", "invalid-opcode"),
+    ),
+    "aarch64": (
+        # udf #0
+        ("ejecuta algo que no existe", "00000000", "invalid-opcode"),
+        # mov x9, #1 ; mov sp, x9 ; ldr x0, [sp] — la emulacion no comprueba la
+        # alineacion de la pila y lo informa por la direccion.
+        ("desalinea la pila y la usa", "290080d23f010091e00340f9", ("alignment", "page-fault")),
+    ),
+}
+
+
+def test_hostile(proc, timeout, arch):
+    """Lo que una vez dejo muda la maquina, y no puede volver a hacerlo.
+
+    Cada caso de aca **mato al kernel** cuando se lo probo. Estan juntos, en un
+    solo arranque, porque de eso se trata: despues de cada uno la maquina tiene que
+    seguir contestando, y el cable tiene que seguir siendo un cable (D17).
+    """
+    import struct
+    failures = []
+    n = 3000
+
+    def verb(name, **args):
+        nonlocal n
+        n += 1
+        resp, _ = ask(proc, [n, name, args], timeout)
+        return resp[1], resp[2]
+
+    def check(label, good, detail=""):
+        print(f"  {label:<58} {'bien' if good else 'MAL'}")
+        if not good:
+            failures.append(f"{label}: {detail}")
+
+    back = verb("describe", what=["exec"])[1]["exec"]["return"]
+    ok, u = verb("mem.claim", bytes=4096, user=True)
+
+    def supervised(code, **args):
+        verb("mem.write", handle=u["handle"], bytes=code)
+        return verb("exec", handle=u["handle"], mode="supervised", **args)[1]
+
+    # --- Codigo sin privilegio
+    for label, code, cause in HOSTILE[arch]:
+        r = supervised(bytes.fromhex(code) + back, deadline_ms=1000)
+        got = (r.get("fault") or {}).get("cause")
+        wanted = cause if isinstance(cause, tuple) else (cause,)
+        check(f"sin privilegio, {label}", got in wanted and not r.get("cancelled"), r)
+        # Y el que sigue tiene que andar: uno de estos rompia el proximo.
+        r = supervised(PROGRAMS[arch]["ok"][:-len(_ret(arch))] + back)
+        check("  y el siguiente corre",
+              r.get("registers", {}).get(PROGRAMS[arch]["registro"]) == 0xC0FFEE, r)
+
+    # Un plazo que vence antes de que el codigo empiece. No encontraba que cortar,
+    # y el bucle quedaba corriendo en el nucleo que atiende.
+    r = supervised(FOREVER[arch], deadline_ms=0)
+    check("un plazo de cero milisegundos corta igual", r.get("cancelled"), r)
+    # Y uno largo no se corta antes: el reloj de x86 cuenta cuatro segundos.
+    start = time.time()
+    r = supervised(FOREVER[arch], deadline_ms=5500)
+    took = time.time() - start
+    check("uno de cinco segundos y medio los dura",
+          r.get("cancelled") and 5.3 < took < 9, f"{took:.1f} s, {r}")
+    # Los registros de un corte son los del corte, no los del principio.
+    r = supervised(PROGRAMS[arch]["ok"][:-len(_ret(arch))] + FOREVER[arch], deadline_ms=200)
+    check("un corte dice con que registros quedo",
+          r["registers"][PROGRAMS[arch]["registro"]] == 0xC0FFEE, r.get("registers"))
+    verb("release", handle=u["handle"])
+
+    # --- Los handlers
+    core = core_for_raw(lambda _, v, a: verb(v, **a))
+
+    def ring(writes):
+        ok, p = verb("mem.claim", bytes=4096, align=4096)
+        verb("mem.write", handle=p["handle"], bytes=emit_writes(arch, writes))
+        verb("exec", handle=p["handle"], mode="raw", core=core)
+        for _ in range(5):
+            verb("describe")
+        verb("release", handle=p["handle"])
+
+    ok, r = verb("mem.claim", bytes=4096, user=True)
+    ok, e = verb("irq.install", handle=r["handle"], msi=True)
+    check("un handler en memoria del agente se rechaza",
+          not ok and "not claimed for the agent" in e["error"], e)
+    verb("release", handle=r["handle"])
+
+    ok, c = verb("mem.claim", bytes=4096, align=4096)
+    verb("mem.write", handle=c["handle"], bytes=PROGRAMS[arch]["falla"])
+    ok, r = verb("irq.install", handle=c["handle"], msi=True)
+    ring(r["trigger"])
+    found = [h for h in verb("describe", what=["handlers"])[1]["handlers"]
+             if h["interrupt"] == r["interrupt"]]
+    check("un handler que falla es un dato",
+          found and (found[0]["fault"] or {}).get("cause") == "page-fault", found)
+
+    verb("release", handle=c["handle"])
+    left = [h for h in verb("describe", what=["handlers"])[1]["handlers"]
+            if h["interrupt"] == r["interrupt"]]
+    check("devolver su memoria lo desinstala", not left, left)
+    ok, again = verb("mem.claim", at=c["start"], bytes=4096)
+    verb("mem.write", handle=again["handle"], bytes=b"\xff" * 4096)
+    ring(r["trigger"])
+    check("y si el aparato insiste no salta a lo que haya ahi", verb("describe")[0])
+    verb("release", handle=again["handle"])
+
+    # Numeros que no existen. En x86_64 el 132 era, recortado, el del cable.
+    ok, c = verb("mem.claim", bytes=4096, align=4096)
+    for number in (132 if arch == "x86_64" else 900, 1 << 33):
+        ok, e = verb("irq.install", handle=c["handle"], interrupt=number)
+        check(f"la interrupcion {number} no existe",
+              not ok and e["error"] == "no-such-interrupt", e)
+    verb("release", handle=c["handle"])
+
+    # --- Los permisos
+    ok, small = verb("mem.claim", bytes=100)
+    ok, e = verb("dma.allow", device=8, handle=small["handle"])
+    check("no se permite DMA sobre media pagina", not ok and "whole" in e["error"], e)
+    # Un buzon en una direccion impar: en aarch64 leer los indices era un fault.
+    ok, odd = verb("mem.claim", bytes=4096)
+    ok, e = verb("listen", handle=odd["handle"])
+    check("un buzon desalineado se rechaza",
+          odd["start"] % 4 == 0 or (not ok and "aligned" in e["error"]), e)
+    verb("release", handle=odd["handle"])
+    ok, e = verb("dma.allow", device=(1 << 32) + 8, handle=small["handle"])
+    check("un numero de aparato que no entra no es otro aparato",
+          not ok and "device" in e["error"], e)
+    verb("release", handle=small["handle"])
+
+    # --- Pedidos mal hechos que gastaban algo para siempre
+    memory = sorted(verb("describe", what=["memory"])[1]["memory"])
+    top = max(x[0] + x[1] for x in memory)
+    free = next(x for x in memory if x[2] == "free" and x[1] >= 1 << 20)
+    for i in range(10):
+        verb("mem.claim", at=free[0], bytes=free[1] + ((i + 1) << 30))
+    far = ((top >> 30) + 4) << 30
+    reached = []
+    for i in range(10):
+        ok, r = verb("mem.claim", at=far + (i << 31), bytes=4096)
+        reached.append(ok)
+        if ok:
+            verb("release", handle=r["handle"])
+    check("diez aparatos fuera del mapa se alcanzan", all(reached), reached)
+
+    # --- El cable
+    ch = verb("describe", what=["channel"])[1]["channel"]
+    L = ch["layout"]
+
+    def mailbox(capacity, request):
+        # Uno nuevo cada vez: mientras el kernel escucha uno, rearmarlo es
+        # cambiarle los indices a alguien que los esta leyendo.
+        ok, mb = verb("mem.claim", bytes=4096, align=4096)
+        head = bytearray(L["rings"])
+        for field, value in (("magic", ch["magic"]), ("version", ch["version"]),
+                             ("capacity", capacity), ("request_head", len(request))):
+            struct.pack_into("<I", head, L[field], value)
+        verb("mem.write", handle=mb["handle"], bytes=bytes(head) + request)
+        verb("listen", handle=mb["handle"])
+        return mb
+
+    half = enc([777, "describe", {}])[:6]
+    mb = mailbox(64, half)
+    check("medio pedido por el buzon no ensordece al cable", verb("describe")[0])
+    verb("release", handle=mb["handle"])
+
+    # Una respuesta que no entra: se dice por donde se pregunto, entera.
+    mb = mailbox(64, enc([778, "describe", {}]))
+    # El cable va primero, asi que el buzon se atiende cuando el cable calla.
+    for _ in range(20):
+        raw = verb("mem.read", handle=mb["handle"], len=L["rings"] + 128)[1]["bytes"]
+        size = struct.unpack_from("<I", raw, L["response_head"])[0]
+        if size:
+            break
+        time.sleep(0.1)
+    start = L["rings"] + 64
+    try:
+        said, end = dec(raw[start:start + size])
+    except Exception as e:
+        said, end = e, -1
+    check("una respuesta que no entra en el buzon lo dice ahi",
+          end == size and said[0] == 778 and "fit" in said[2].get("error", ""), said)
+    verb("release", handle=mb["handle"])
+
+    # Alguien que se va a mitad de un pedido, y otro que vuelve mas tarde (D14).
+    before = verb("describe", what=["cable"])[1]["cable"]["abandoned"]
+    proc.stdin.write(enc([5, "describe", {}])[:4])
+    proc.stdin.flush()
+    time.sleep(3.5)
+    ok, d = verb("describe", what=["cable"])
+    check("el que se fue a mitad de un pedido no deja mudo el cable",
+          ok and d["cable"]["abandoned"] == before + 1, d)
+    # Y una cabecera que promete lo que no puede ser se rechaza ahi mismo.
+    proc.stdin.write(bytes([0x5B]) + (1 << 40).to_bytes(8, "big"))
+    proc.stdin.flush()
+    resp, _ = read_answer(proc, timeout)
+    check("un largo imposible se rechaza sin esperarlo",
+          resp[2].get("error") == "request too large", resp)
+
+    print()
+    if failures:
+        for f in failures:
+            print(f"  FALLA: {f}")
+        return 1
+    print("  aguante: ok")
+    return 0
+
+
+def _ret(arch):
+    """El retorno comun, que es lo que hay que sacarle a un programa `raw` para
+    que vuelva por la ventanilla."""
+    return (0xD65F03C0).to_bytes(4, "little") if arch == "aarch64" else b"\xc3"
 
 
 def test_supervised(proc, timeout, arch):
@@ -1674,6 +2098,30 @@ def test_supervised(proc, timeout, arch):
         failures.append("apago las interrupciones sin privilegio: NO bajo de anillo")
     else:
         print(f"    volvio como fault: {r['fault']['cause']}")
+        # **La causa tambien se mira.** Cualquier fault alcanzaba para pasar,
+        # incluido uno que no tuviera nada que ver con el privilegio.
+        if r["fault"]["cause"] != prog["cause"]:
+            failures.append(f"fallo por {r['fault']['cause']} y no por {prog['cause']}")
+
+    # 2b. Y la otra mitad de la separacion, que es la que mas importa: desde
+    # aca **no se lee memoria que no sea del agente**. Se prueba con la del
+    # kernel y con un reclamo comun, que es del agente pero no se pidio para
+    # correr sin privilegio.
+    ok, m = ask_verb(94, "describe", {"what": ["memory"]})
+    kernels = next((x[0] for x in m["memory"] if x[2] == "kernel" and x[0] > 0x10000), None)
+    ok, plain = ask_verb(94, "mem.claim", {"bytes": 4096, "align": 4096})
+    for label, where in (("la memoria del kernel", kernels),
+                         ("un reclamo comun", plain["start"] if ok else None)):
+        if where is None:
+            failures.append(f"no hay con que probar {label}")
+            continue
+        ask_verb(94, "mem.write", {"handle": h, "bytes": load_from(arch, where) + back_bytes})
+        ok, r = ask_verb(94, "exec", {"handle": h, "mode": "supervised"})
+        fault = r.get("fault") if ok else None
+        print(f"    leer {label} en {where:#x}: {fault['cause'] if fault else r}")
+        if not fault or fault["cause"] != "page-fault" or fault.get("address") != where:
+            failures.append(f"sin privilegio pudo leer {label}: {r}")
+    ask_verb(94, "release", {"handle": plain["handle"]})
 
     # 3. Y los pedidos que el kernel tiene que rechazar.
     #
@@ -1681,11 +2129,19 @@ def test_supervised(proc, timeout, arch):
     # aceptara aca, el agente podria enmascarar las interrupciones en el nucleo
     # que sostiene el cordon, y "la interrupcion tiene prioridad" pasaria a ser
     # una intencion. No se le da nucleo a proposito.
-    ok, r = ask_verb(96, "exec", {"handle": h, "mode": "raw"})
+    #
+    # Con memoria **comun**, y mirando el motivo: con la del agente el pedido se
+    # rechaza igual por otra razon, asi que esta prueba pasaba aunque D29 no
+    # existiera.
+    ok, plain = ask_verb(96, "mem.claim", {"bytes": 4096, "align": 4096})
+    ok, r = ask_verb(96, "exec", {"handle": plain["handle"], "mode": "raw"})
     if ok:
         failures.append("acepto raw en el nucleo que atiende el protocolo")
+    elif "needs a core" not in r["error"]:
+        failures.append(f"rechazo raw aca, pero no por D29: {r}")
     else:
         print(f"    y raw en este nucleo no corre: {r}")
+    ask_verb(96, "release", {"handle": plain["handle"]})
     ok, r = ask_verb(97, "exec", {"handle": h})
     if ok:
         failures.append("acepto un exec sin modo: el kernel eligio por el agente")
@@ -1910,19 +2366,26 @@ def test_on_core(proc, timeout, arch):
 NVME_CLASS = (0x01, 0x08, 0x02)
 
 
-def pcie_scan(ask_verb, ident, ecam, buses=1):
-    """Recorre el bus y devuelve lo que hay: (bdf, offset, id, clase, bar0).
+def pcie_scan(ask_verb, ident, ecam):
+    """Recorre PCIe y devuelve lo que hay: (bdf, offset, id, clase, bar0).
 
-    Es lo mismo que hara el cargador desde el blob, y por los mismos verbos: el
+    Es lo mismo que hace el cargador desde el blob, y por los mismos verbos: el
     kernel publica **donde se configura** PCIe, no que hay conectado (D4).
+
+    Empieza por el primer bus, y cada puente que encuentra suma el que tiene del
+    otro lado. Quedarse con el primero andaba en la maquina de prueba y no en una
+    de verdad, donde el disco suele estar atras de uno.
     """
+    ok, d = ask_verb(ident, "describe", {"what": ["pcie"]})
+    buses = d["pcie"]["bus_end"] - d["pcie"]["bus_start"] + 1
     ok, cfg = ask_verb(ident, "mem.claim", {"at": ecam, "bytes": buses << 20})
     if not ok:
         # El motivo importa: "ya reclamado" quiere decir que otra prueba de esta
         # misma sesion no lo solto, y eso no se parece en nada a "no hay bus".
         return None, cfg
     found = []
-    for bus in range(buses):
+    pending = [0]
+    for bus in pending:
         for dev in range(32):
             off = (bus << 20) | (dev << 15)
             ok, r = ask_verb(ident, "mem.read", {"handle": cfg["handle"], "off": off, "len": 4})
@@ -1935,6 +2398,14 @@ def pcie_scan(ask_verb, ident, ecam, buses=1):
                 continue
             ok, r = ask_verb(ident, "mem.read", {"handle": cfg["handle"], "off": off + 8, "len": 4})
             klass = int.from_bytes(r["bytes"], "little")
+            ok, r = ask_verb(ident, "mem.read", {"handle": cfg["handle"], "off": off + 0xE, "len": 1})
+            if r["bytes"][0] & 0x7F == 1:
+                # Un puente: que bus hay del otro lado lo dice el.
+                ok, r = ask_verb(ident, "mem.read",
+                                 {"handle": cfg["handle"], "off": off + 0x19, "len": 1})
+                beyond = r["bytes"][0] - d["pcie"]["bus_start"]
+                if bus < beyond < buses and beyond not in pending:
+                    pending.append(beyond)
             ok, r = ask_verb(ident, "mem.read", {"handle": cfg["handle"], "off": off + 0x10, "len": 4})
             bar0 = int.from_bytes(r["bytes"], "little")
             # Un BAR de 64 bits ocupa DOS ranuras: los bits 2:1 en `10` dicen
@@ -2106,12 +2577,14 @@ class Nvme:
         deadline = time.time() + max(timeout_ms, 500) / 1000.0
         while time.time() < deadline:
             csts = self.reg_read(NVME_CSTS)
-            if csts is None:
+            # Todos unos no es un estado: es que no hay nadie del otro lado.
+            if csts is None or csts == 0xFFFFFFFF:
                 return "el controlador dejo de contestar"
             if csts & 1 == want:
                 return None
-            # Bit 1 de CSTS: se murio y hay que resetearlo entero.
-            if csts & 2:
+            # Bit 1 de CSTS: se murio. Al apagarlo no importa: apagarlo es lo que
+            # lo limpia.
+            if want and csts & 2:
                 return "el controlador informa una falla fatal"
         return f"no llego a RDY={want} en {timeout_ms} ms"
 
@@ -2177,7 +2650,14 @@ class Nvme:
         return None
 
     def release(self):
-        """Suelta lo reclamado. Lo que el agente toma, el agente devuelve."""
+        """Apaga el disco y suelta lo reclamado.
+
+        Apagarlo va antes: mientras esta prendido puede escribir en sus colas, y esa
+        memoria va a ser de otro.
+        """
+        if self.window:
+            self.reg_write(NVME_CC, 0)
+            self.wait_ready(0, 5000)
         for claim in self.claims + ([self.window] if self.window else []):
             self.ask(self._id(), "release", {"handle": claim["handle"]})
         self.claims = []
@@ -2245,10 +2725,15 @@ class Nvme:
                 q["phase"] ^= 1
             # Y decirle hasta donde se leyo, o la cola se llena y se traba.
             self.reg_write(self.bell(qid, 1), q["cq_head"])
+            answered = int.from_bytes(entry[12:14], "little")
+            if answered != self.tag:
+                # La de un comando que se dio por perdido. Creerle seria dar por
+                # hecho el de ahora.
+                return None, f"contesto el comando {answered} y se esperaba el {self.tag}"
+            self.tag += 1
             code = status >> 1
             if code:
                 return None, f"el controlador rechazo el comando: estado {code:#x}"
-            self.tag += 1
             return entry, None
         return None, "el controlador no contesto en 5 s"
 
@@ -2385,7 +2870,10 @@ class Nvme:
         block = ns["block_bytes"]
         header = payload_header(body, entry)
         # Cabecera y payload de una: un solo reclamo, y se escribe seguido.
-        padded = bytes(header) + body + bytes((-len(body)) % block)
+        # La cabecera ocupa **un bloque**, mida lo que mida: el payload se busca en
+        # el bloque uno, no en el byte 512.
+        padded = (bytes(header) + bytes((-len(header)) % block)
+                  + body + bytes((-len(body)) % block))
         room = (len(padded) + 4095) // 4096 * 4096
         ok, claim = self.ask(self._id(), "mem.claim", {"bytes": room, "align": 4096})
         if not ok:
@@ -2637,9 +3125,9 @@ def test_persist(proc, timeout, arch, only_check=False):
     print(f"  releidos del disco: {loaded['size']} bytes")
 
     if core is None:
-        print("  (sin un nucleo libre donde correrlo)")
+        print("  FALLA: sin un nucleo libre donde correrlo")
         nvme.release()
-        return 0
+        return 1
     ok, out = ask_verb(520, "exec", {"handle": loaded["claim"]["handle"],
                                      "mode": "raw", "core": core,
                                      "off": loaded["entry"], "deadline_ms": 1000})
@@ -3742,10 +4230,32 @@ def transport_program(arch, where, bell):
     a.load(s[5], s[2], 42, 2)
     a.cmpi(s[5], TRANSPORT_MAX_REQUEST)
     a.bhs("drop")
+    # Y que los traiga **de verdad**: ese numero lo escribio quien lo mando. La
+    # placa sabe cuanto media el paquete, y creerle al otro era meter en el buzon
+    # pedazos de paquetes anteriores.
+    a.movi(s[0], where["rx_ring"])
+    a.add(s[0], _R_RXOFF)
+    a.load(s[1], s[0], 8, 2)
+    a.mov(s[3], s[5])
+    a.addi(s[3], 44)
+    a.cmp(s[1], s[3])
+    a.bhs("it_is_all_there")
+    a.b("drop")
+    a.label("it_is_all_there")
 
     # --- Del paquete al anillo de pedidos, byte por byte.
     a.movi(s[6], where["mailbox"])
     a.load(s[7], s[6], where["off_req_head"], 4)
+    # Si el kernel todavia no leyo lo anterior, puede no haber lugar. Se descarta:
+    # pisarlo rompia tambien los pedidos que ya estaban.
+    a.load(s[0], s[6], where["off_req_tail"], 4)
+    a.mov(s[1], s[7])
+    a.sub(s[1], s[0])
+    a.trunc32(s[1])
+    a.add(s[1], s[5])
+    a.movi(s[3], TRANSPORT_CAPACITY + 1)
+    a.cmp(s[1], s[3])
+    a.bhs("drop")
     a.movi(s[8], 0)
     a.label("copy_in")
     a.cmp(s[8], s[5])
@@ -3769,6 +4279,9 @@ def transport_program(arch, where, bell):
     a.store(s[6], where["off_req_head"], s[7], 4)
 
     bump("to_mailbox")
+    # Y el indice antes que el timbre: si el kernel se despierta y todavia ve el
+    # viejo, se vuelve a dormir con un pedido esperando.
+    a.barrier()
     # Y avisarle, que es lo unico que lo despierta.
     a.raw(emit_writes(arch, bell["writes"], con_ret=False))
 
@@ -3845,6 +4358,7 @@ def transport_program(arch, where, bell):
     a.movi(s[1], 0)
     a.store(s[0], 12, s[1], 4)
     a.barrier()
+    a.mov(s[2], s[0])                    # el descriptor, para ver cuando sale
     a.addi(_R_TXOFF, DESC_BYTES)
     a.andi(_R_TXOFF, 7)
     a.addi(_R_TXIDX, 1)
@@ -3852,6 +4366,17 @@ def transport_program(arch, where, bell):
     a.movi(s[0], where["tdt"])
     a.store(s[0], 0, _R_TXIDX, 4)
     bump("answered")
+    # Hay **un solo** buffer de salida, y la placa lo lee por su cuenta. Hasta que
+    # no avise que termino no se arma el siguiente, o se lo cambia a medio mandar.
+    a.label("sending")
+    a.movi(s[0], where["stop"])
+    a.load(s[1], s[0], 0, 4)
+    a.cmpi(s[1], 0)
+    a.bne("done")
+    a.load(s[1], s[2], 12, 1)
+    a.andi(s[1], 1)
+    a.cmpi(s[1], 0)
+    a.beq("sending")
     a.b("loop")
 
     a.label("done")
@@ -3982,6 +4507,7 @@ def test_transport(proc, timeout, arch, port):
         "req_ring": mb["start"] + L["rings"],
         "resp_ring": mb["start"] + L["rings"] + TRANSPORT_CAPACITY,
         "off_req_head": L["request_head"],
+        "off_req_tail": L["request_tail"],
         "off_resp_head": L["response_head"],
         "off_resp_tail": L["response_tail"],
         "rdt": nic.window["start"] + E1000_RDT,
@@ -4074,6 +4600,36 @@ def test_transport(proc, timeout, arch, port):
         else:
             print(f"  y lo que contesto es la maquina de verdad:"
                   f" clock={answer[2]['clock']}")
+
+    # Y una respuesta que **no entra en un datagrama**. El transporte no sabe donde
+    # termina un mensaje: es un cano, y quien los arma son las puntas. Con una sola
+    # corta eso no se probaba nunca.
+    if answer is not None:
+        request = enc([want_id + 1, "describe", {"what": ["tables", "exec", "channel"]}])
+        sock.sendto(bytes([len(request) & 0xFF, len(request) >> 8]) + request,
+                    ("127.0.0.1", port))
+        big, raw_back, datagrams = None, b"", 0
+        deadline = time.time() + 10.0
+        while big is None and time.time() < deadline:
+            try:
+                back, _ = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            datagrams += 1
+            raw_back = transport_frames(back, raw_back)
+            try:
+                big, _ = dec(raw_back)
+            except Incomplete:
+                pass
+        ok, same = ask_verb(845, "describe", {"what": ["tables", "exec"]})
+        if big is None:
+            failures.append(f"una respuesta larga no llego entera ({len(raw_back)} bytes)")
+        elif datagrams < 2:
+            failures.append("la respuesta larga entro en un datagrama: no prueba nada")
+        elif big[0] != want_id + 1 or any(big[2].get(k) != same[k] for k in same):
+            failures.append("la respuesta larga llego, pero no es la misma que por el cable")
+        else:
+            print(f"  y una de {len(raw_back)} bytes llego entera en {datagrams} datagramas")
     sock.close()
 
     # Pararlo, y comprobar que el cable siguio vivo todo el tiempo (D17).
@@ -4370,15 +4926,15 @@ def test_dma(proc, timeout, arch):
 
     ok, d = ask_verb(100, "describe", {"what": ["iommu", "pcie"]})
     if not ok or d["iommu"] is None:
-        print("  dma: sin iommu en esta maquina, no hay nada que hacer cumplir")
-        return 0
+        print("  FALLA: sin iommu, y las maquinas de prueba tienen uno")
+        return 1
     print(f"  iommu: {d['iommu']['kind']} en {d['iommu']['address']:#x}")
     if not d["iommu"]["enabled"]:
         # La maquina tiene IOMMU y el kernel todavia no se lo programa. Decirlo
         # es la mitad del punto: un agente que crea que hay una garantia que no
         # hay escribe drivers contra una suposicion falsa (P4).
-        print("  dma: el kernel todavia no programa este iommu, asi que no traduce")
-        return 0
+        print("  FALLA: el iommu esta y no traduce")
+        return 1
     if d["pcie"] is None:
         print("  la maquina no informa PCIe")
         return 1
@@ -4398,8 +4954,8 @@ def test_dma(proc, timeout, arch):
             bdf, slot = dev << 3, off
             break
     if bdf is None:
-        print("  no hay un aparato con DMA en este bus")
-        return 0
+        print("  FALLA: no hay un aparato con DMA en este bus")
+        return 1
     print(f"  aparato encontrado: el bus lo llama {bdf:#x}")
 
     # Su ventana de registros, y permiso para que sea maestro del bus — sin eso
@@ -4546,6 +5102,8 @@ def test_dma(proc, timeout, arch):
         print(f"  y despues de soltarla:          {got.hex() if got else '?'}")
         if got != pattern:
             failures.append("al soltar el reclamo no se le saco el permiso al aparato")
+    else:
+        failures.append(f"no se pudo volver a reclamar para ver si el permiso se saco: {v}")
 
     # Soltar la ventana de configuracion. **No es prolijidad**: la siguiente
     # prueba que quiera mirar el bus se encuentra con `already-claimed` y falla
@@ -4700,7 +5258,17 @@ def test_handler(proc, timeout, arch):
     ok, d = ask_verb(53, "describe", {"what": ["interrupts"]})
     cable = d["interrupts"].get("serial")
     if cable and cable.get("gsi"):
-        ok, e = ask_verb(54, "irq.install", {"handle": h, "interrupt": cable["gsi"]})
+        gsi = cable["gsi"]
+    elif arch == "x86_64":
+        # Esta maquina no trae la tabla que dice donde esta la consola. En una
+        # PC el puerto serie es el cable 4 desde siempre, y es el que usa el
+        # kernel: saltearse la prueba aca era no hacerla nunca en x86_64.
+        gsi = 4
+    else:
+        gsi = None
+        failures.append("la maquina no dice por que interrupcion avisa el cable")
+    if gsi is not None:
+        ok, e = ask_verb(54, "irq.install", {"handle": h, "interrupt": gsi})
         print(f"  y el cable del kernel:            {'ok ' if ok else 'ERROR'} {e}")
         if ok or e.get("error") != "is-kernel-interrupt":
             failures.append("dejo instalar un handler sobre el cable del kernel")
@@ -5093,6 +5661,12 @@ def main():
                     help="el agente declara cuanto puede tardar su codigo")
     ap.add_argument("--recover", action="store_true",
                     help="recupera un nucleo cuyo codigo no vuelve")
+    ap.add_argument("--errors", action="store_true",
+                    help="pide todo lo que se puede pedir mal y mira el error")
+    ap.add_argument("--hostile", action="store_true",
+                    help="todo lo que alguna vez dejo muda la maquina")
+    ap.add_argument("--qemu", default="", metavar="ARGUMENTOS",
+                    help="argumentos de mas para QEMU, separados por espacios")
     ap.add_argument("--clock", action="store_true",
                     help="comprueba que el reloj de la maquina mida tiempo (deuda 17)")
     ap.add_argument("--cancel-blob", action="store_true",
@@ -5158,6 +5732,7 @@ def main():
     # fisica dejan de ser los que invento QEMU y pasan a ser los del silicio.
     if args.kvm:
         cmd += ["-accel", "kvm"]
+    cmd += args.qemu.split()
     # Sin ACPI el firmware le pasa al kernel un device tree en su lugar: es el
     # otro dialecto en el que una maquina se describe, y el kernel tiene que
     # poder averiguar lo mismo por los dos (P4).
@@ -5200,6 +5775,9 @@ def main():
                 # y no dice por que. Costo un rato largo averiguarlo una vez.
                 print(f"\nno arranco: {e}")
                 if proc.stderr is not None:
+                    # Primero matarlo: con QEMU vivo este `read` espera para
+                    # siempre, y lo que habia para contar se pierde.
+                    proc.kill()
                     said = proc.stderr.read().decode("utf-8", "replace").strip()
                     if said:
                         print("lo que dijo el script:")
@@ -5244,6 +5822,12 @@ def main():
         if args.memory:
             print()
             rc |= test_memory(proc, args.timeout)
+        if args.errors:
+            print("\n== cada error vuelve con su nombre ==")
+            rc |= test_errors(proc, args.timeout, args.arch)
+        if args.hostile:
+            print("\n== lo que alguna vez dejo muda la maquina ==")
+            rc |= test_hostile(proc, args.timeout, args.arch)
         if args.run_exec:
             print()
             rc |= test_exec(proc, args.timeout, args.arch)

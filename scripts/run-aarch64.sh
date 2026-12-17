@@ -121,7 +121,11 @@ exec qemu-system-aarch64 \
     `# el blob entra en 256 KiB y el payload no tiene por que. Va vacio salvo que` \
     `# PAYLOAD= diga con que llenarlo, y se crea solo la primera vez.` \
     -drive file="$DISK",if=none,id=payload,format=raw \
-    -device nvme,serial=kornelia,drive=payload \
+    `# Y cuelga de un puente, en un bus propio, que es donde suele estar en una` \
+    `# maquina de verdad: con el disco en el bus cero nadie notaba que el` \
+    `# cargador no miraba ningun otro.` \
+    -device pcie-root-port,id=behind,chassis=1 \
+    -device nvme,serial=kornelia,drive=payload,bus=behind \
     `# La misma placa de red que en x86_64, y por eso mismo: una placa de red no` \
     `# se puede manejar por clase —02.00.00 solo dice "ethernet"—, asi que hay` \
     `# que elegir modelo, y elegir el mismo es lo que permite un solo driver en` \

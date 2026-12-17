@@ -63,6 +63,17 @@ otra sin informar persistente ejecutando cancelado
 """.split())
 
 
+# Y las que ademas delatan una **frase** en espanol. Sueltas no sirven para un
+# identificador —`la` puede ser cualquier abreviatura— pero en un texto del kernel
+# no tienen otra explicacion. Sin estas, "el SMMU no esta encendido" pasaba: no
+# tenia ninguna de las de arriba.
+SPOKEN = set("""
+los las del que una hay esta este estan con por sin para como fue ser
+encendido encendio confirmo traduce termino terminado reporto trae llamo
+pudo puede avanza direcciona declara
+""".split())
+
+
 def words(name):
     """Parte un identificador en palabras: por `_` y por mayuscula."""
     for chunk in name.split('_'):
@@ -199,7 +210,7 @@ def check_strings(path):
     bad = []
     for line, lit in rust_strings(path.read_text()):
         for word in re.findall(r'[A-Za-z]+', lit.lower()):
-            if word in FORBIDDEN:
+            if word in FORBIDDEN or word in SPOKEN:
                 bad.append((line, lit, word))
                 break
     return bad

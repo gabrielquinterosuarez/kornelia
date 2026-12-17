@@ -28,3 +28,12 @@ jobs:
 
       - name: Porton
         run: ./scripts/check.sh
+
+      # Lo que dijo cada maquina, entero. Sin esto una falla de CI se queda sin
+      # causa apenas vencen los registros, y ya paso.
+      - name: Guardar lo que dijeron las maquinas
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: porton
+          path: target/porton/

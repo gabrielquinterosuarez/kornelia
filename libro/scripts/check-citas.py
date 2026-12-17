@@ -66,14 +66,17 @@ def check(citation, cache):
     lines = cache[citation["path"]]
 
     cited = int(citation["line"])
-    if cited < 1 or cited > len(lines):
+    anchor = citation["anchor"]
+    beyond = cited < 1 or cited > len(lines)
+    # Que la linea ya no exista no quiere decir que la cita este rota: el archivo
+    # pudo achicarse. Con ancla se la busca, como a cualquiera que se corrio.
+    if beyond and anchor is None:
         return NO_LINE, None, f"el archivo tiene {len(lines)} lineas"
 
-    anchor = citation["anchor"]
     if anchor is None:
         return NO_ANCHOR, cited, "sin ancla: no se puede comprobar que siga diciendo lo mismo"
 
-    if anchor in lines[cited - 1]:
+    if not beyond and anchor in lines[cited - 1]:
         return OK, cited, ""
 
     # El ancla no esta donde decia la cita. Si aparece en otro lado, el codigo
@@ -140,7 +143,8 @@ def main():
 
     if args.fix and counts[MOVED]:
         print(f"Se corrigieron {counts[MOVED]} numeros de linea.")
-        return 0
+        # Las corridas quedaron bien; las rotas no las arregla nadie solo.
+        counts[MOVED] = 0
 
     bad = counts[MOVED] + counts[BROKEN] + counts[NO_FILE] + counts[NO_LINE]
     if args.strict:
