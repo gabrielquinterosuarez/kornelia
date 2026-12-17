@@ -1307,6 +1307,22 @@ def test_deadline(proc, timeout, arch):
     if core is not None:
         ok, cr = ask_verb(169, "mem.claim", {"bytes": 4096, "align": 4096})
         ask_verb(170, "mem.write", {"handle": cr["handle"], "bytes": FOREVER[arch]})
+
+        # Sin esperar no hay quien mire el plazo, asi que el kernel tiene que
+        # **negarse**: aceptarlo y no cumplirlo es dejar que el agente cuente con
+        # un corte que no va a llegar. Va antes del que espera a proposito: si el
+        # trabajo se hubiera dejado igual, el nucleo estaria ocupado y el de
+        # abajo tambien fallaria.
+        ok, r = ask_verb(173, "exec", {"handle": cr["handle"], "mode": "raw",
+                                       "core": core, "wait": False,
+                                       "deadline_ms": 100})
+        if ok:
+            failures.append("acepto un plazo sin esperar, y no lo iba a cumplir")
+        elif "deadline_ms" not in str(r):
+            failures.append(f"rechazo el plazo sin esperar por otro motivo: {r}")
+        else:
+            print(f"  sin esperar no acepta un plazo, y lo dice: {r['error']}")
+
         ok, r = ask_verb(171, "exec", {"handle": cr["handle"], "mode": "raw",
                                        "core": core, "deadline_ms": 100})
         if not ok:
@@ -3999,10 +4015,9 @@ def test_transport(proc, timeout, arch, port):
                                 "bytes": transport_header(nic.mac)})
 
     ok, r = ask_verb(837, "exec", {"handle": code_mem["handle"], "mode": "raw",
-                                   "core": core, "wait": False,
-                                   "deadline_ms": 60000})
+                                   "core": core, "wait": False})
     if not ok:
-        print(f"  no se pudo arrancar el transporte: {r}")
+        print(f"  FALLA: no se pudo arrancar el transporte: {r}")
         nic.release()
         return 1
     print(f"  corriendo en un nucleo del agente; de aca en mas la placa es suya")

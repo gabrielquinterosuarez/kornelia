@@ -804,9 +804,8 @@ fn write_exec<P: Platform>(p: &mut P, w: &mut Writer<'_>) {
     }
 
     // Y por cuales de esos pasan los argumentos, en orden. En el primero llega
-    // la direccion de entrada; un blob recibe ademas en el segundo la direccion
-    // de la ventanilla con la que le habla al kernel (D18). Van los nombres y no
-    // los indices porque un nombre es lo que el agente puede pedir (D3).
+    // la direccion de entrada. Van los nombres y no los indices porque un nombre
+    // es lo que el agente puede pedir (D3).
     w.text("arguments");
     w.array(P::ARGUMENTS.len());
     for i in P::ARGUMENTS {
@@ -1522,9 +1521,9 @@ fn finish_reply<P: Platform>(p: &mut P, id: u64, w: Writer<'_>) {
 /// esperando la respuesta. Sin `core`, corre en el nucleo que atiende el
 /// protocolo, que es lo que hacia siempre.
 ///
-/// Lo que todavia no hace: recibir un estado inicial de registros. El codigo
-/// recibe en el primer registro de argumento su propia direccion, para poder
-/// encontrar sus datos sin depender de donde lo hayan cargado.
+/// **Y con que registros arranca, tambien** (`regs`). El que no se pide queda en
+/// cero, salvo el primero de argumento: ahi el codigo recibe su propia
+/// direccion, para encontrar sus datos sin depender de donde lo hayan cargado.
 fn exec<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
     let Some(a) = read_args(r) else {
         return reply_error(p, id, "malformed arguments");
@@ -1561,6 +1560,14 @@ fn exec<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
     // corria siempre aca; desde que elige nucleo, ya no.
     if !supervised && a.core.is_none() {
         return reply_error(p, id, "exec raw needs a core: the protocol core only runs supervised");
+    }
+
+    // Un plazo lo hace cumplir **el que espera**: en otro nucleo es este el que
+    // mira el reloj y manda a cortar. Si no se espera no lo mira nadie, asi que
+    // se rechaza. Aceptarlo en silencio seria peor que no ofrecerlo: el agente
+    // contaria con un corte que no va a llegar (P4, P6).
+    if a.core.is_some() && a.wait == Some(false) && a.deadline_ms.is_some() {
+        return reply_error(p, id, "deadline_ms needs wait: nobody enforces it otherwise");
     }
 
     // Se comprueba que la entrada este adentro del reclamo. Un byte alcanza:
