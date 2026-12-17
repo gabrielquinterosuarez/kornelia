@@ -22,9 +22,12 @@ import os
 import re
 import select
 import socket
+import stat
 import subprocess
 import sys
+import termios
 import time
+import tty
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Donde van las fotos de pantalla y los sockets de control. `target/` ya esta
@@ -1873,7 +1876,7 @@ HOSTILE = {
 }
 
 
-def test_hostile(proc, timeout, arch):
+def test_hostile(proc, timeout, arch, qmp_path):
     """Lo que una vez dejo muda la maquina, y no puede volver a hacerlo.
 
     Cada caso de aca **mato al kernel** cuando se lo probo. Estan juntos, en un
@@ -2107,6 +2110,28 @@ def test_hostile(proc, timeout, arch):
     ok, d = verb("describe", what=["cable"])
     check("el que se fue a mitad de un pedido no deja mudo el cable",
           ok and d["cable"]["abandoned"] == before + 1, d)
+    # Y si el que vuelve corta la linea, no hace falta esperar: ni se pierde lo
+    # primero que dice, ni le completa el pedido al que se fue. Aca lo que falta son
+    # diez bytes de un `mem.write`, que es donde se ve la diferencia.
+    ok, t = verb("mem.claim", bytes=4096, align=4096)
+    verb("mem.write", handle=t["handle"], bytes=b"\x11" * 64)
+    whole = enc([6, "mem.write", {"handle": t["handle"], "bytes": b"\x22" * 64}])
+    proc.stdin.write(whole[:-10])
+    proc.stdin.flush()
+    time.sleep(0.3)
+    refused = qmp(qmp_path, {"execute": "chardev-send-break",
+                             "arguments": {"id": "serial0"}})
+    time.sleep(0.1)
+    start = time.time()
+    ok, d = verb("describe", what=["cable"])
+    took = time.time() - start
+    check("cortar la linea arranca de cero, en el acto",
+          refused is None and ok and took < 1 and d["cable"]["breaks"] == 1
+          and d["cable"]["abandoned"] == before + 2, (refused, took, d))
+    ok, r = verb("mem.read", handle=t["handle"], len=64)
+    check("  y no completa el pedido del que se fue", ok and r["bytes"] == b"\x11" * 64, r)
+    verb("release", handle=t["handle"])
+
     # Y una cabecera que promete lo que no puede ser se rechaza ahi mismo.
     proc.stdin.write(bytes([0x5B]) + (1 << 40).to_bytes(8, "big"))
     proc.stdin.flush()
@@ -4819,6 +4844,11 @@ def test_transport(proc, timeout, arch, port):
 
 def qmp_screendump(socket_path, into, timeout=20.0):
     """Le pide a QEMU una foto de la pantalla. Devuelve el motivo si no se pudo."""
+    return qmp(socket_path, {"execute": "screendump", "arguments": {"filename": into}}, timeout)
+
+
+def qmp(socket_path, order, timeout=20.0):
+    """Le da una orden a QEMU por su canal de control. Devuelve el motivo si no pudo."""
     deadline = time.time() + timeout
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
@@ -4848,7 +4878,6 @@ def qmp_screendump(socket_path, into, timeout=20.0):
         answer()                                        # el saludo
         sock.sendall(b'{"execute":"qmp_capabilities"}\n')
         answer()
-        order = {"execute": "screendump", "arguments": {"filename": into}}
         sock.sendall(json.dumps(order).encode() + b"\n")
         # Puede llegar algun evento antes de la respuesta: se saltean.
         for _ in range(20):
@@ -4856,8 +4885,8 @@ def qmp_screendump(socket_path, into, timeout=20.0):
             if "return" in reply:
                 return None
             if "error" in reply:
-                return f"QEMU no pudo volcar la pantalla: {reply['error']}"
-        return "QEMU nunca contesto al volcado"
+                return f"QEMU no pudo: {reply['error']}"
+        return "QEMU nunca contesto"
     except (OSError, EOFError, ValueError) as e:
         return f"el canal de control fallo: {e}"
     finally:
@@ -5638,13 +5667,52 @@ class Attached:
     """
 
     def __init__(self, path):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(path)
-        self.stdin = self.sock.makefile("wb", buffering=0)
-        self.stdout = self.sock.makefile("rb", buffering=0)
+        if stat.S_ISCHR(os.stat(path).st_mode):
+            # Un puerto serie de verdad, del otro lado de un cable de verdad.
+            self.line = os.open(path, os.O_RDWR | os.O_NOCTTY)
+            tty.setraw(self.line)
+            modes = termios.tcgetattr(self.line)
+            modes[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            modes[4] = modes[5] = termios.B115200
+            termios.tcsetattr(self.line, termios.TCSANOW, modes)
+            self.stdin = os.fdopen(os.dup(self.line), "wb", buffering=0)
+            self.stdout = os.fdopen(os.dup(self.line), "rb", buffering=0)
+        else:
+            self.line = None
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(path)
+            self.stdin = self.sock.makefile("wb", buffering=0)
+            self.stdout = self.sock.makefile("rb", buffering=0)
+        self.start_over(path)
+
+    def start_over(self, path):
+        """Que el kernel se olvide de lo que el anterior haya dejado por la mitad.
+
+        Sin esto, lo primero que se dice se pega atras de medio pedido ajeno, y
+        puede **completarlo**: un `mem.write` al que le faltaban diez bytes se
+        ejecutaba con los diez primeros del pedido siguiente. Va fuera de los datos,
+        cortando la linea, porque adentro cualquier marca podria ser parte de un
+        pedido.
+        """
+        if self.line is not None:
+            termios.tcsendbreak(self.line, 0)
+            time.sleep(0.1)
+            termios.tcflush(self.line, termios.TCIFLUSH)
+            return
+        control = path + ".qmp"
+        order = {"execute": "chardev-send-break", "arguments": {"id": "cord"}}
+        if os.path.exists(control) and qmp(control, order, 5.0) is None:
+            time.sleep(0.1)
+            return
+        # Sin con que cortar queda callarse: a los tres segundos el kernel da por
+        # abandonado lo que estuviera a medias.
+        time.sleep(3.2)
 
     def kill(self):
-        self.sock.close()
+        if self.line is not None:
+            os.close(self.line)
+        else:
+            self.sock.close()
 
     def wait(self):
         pass
@@ -5783,7 +5851,8 @@ def main():
     ap.add_argument("--console", action="store_true",
                     help="una terminal para hablarle al kernel a mano")
     ap.add_argument("--connect", metavar="SOCKET", nargs="?", const=DEFAULT_SOCKET,
-                    help="hablarle a una maquina que ya esta viva, en vez de arrancar una")
+                    help="hablarle a una maquina que ya esta viva, en vez de arrancar una: "
+                         "un socket, o un puerto serie como /dev/ttyUSB0")
     ap.add_argument("--write-blob", metavar="RUTA",
                     help="escribe un blob.bin de prueba para esta arquitectura y sale")
     ap.add_argument("--msi", action="store_true",
@@ -5958,7 +6027,7 @@ def main():
             rc |= test_errors(proc, args.timeout, args.arch)
         if args.hostile:
             print("\n== lo que alguna vez dejo muda la maquina ==")
-            rc |= test_hostile(proc, args.timeout, args.arch)
+            rc |= test_hostile(proc, args.timeout, args.arch, qmp_path)
         if args.run_exec:
             print()
             rc |= test_exec(proc, args.timeout, args.arch)

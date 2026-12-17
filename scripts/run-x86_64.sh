@@ -88,6 +88,12 @@ else
     DISPLAY_ARGS=(-display none)
 fi
 
+# Con SOCKET, el control va al lado: es por donde el que se engancha puede **cortar
+# la linea** para arrancar de cero, que en un cable de verdad lo hace el puerto.
+if [ -n "${SOCKET:-}" ]; then
+    QMP=${QMP:-$SOCKET.qmp}
+fi
+
 QMP_ARGS=()
 if [ -n "${QMP:-}" ]; then
     rm -f "$QMP"

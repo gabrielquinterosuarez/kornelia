@@ -16,6 +16,7 @@ const LSR: u16 = COM1 + 5;
 const SCRATCH: u16 = COM1 + 7;
 
 const LSR_OVERRUN: u8 = 1 << 1; // llego un byte y no habia donde ponerlo
+const LSR_BREAK: u8 = 1 << 4; // cortaron la linea: no es un byte
 const LSR_DATA_READY: u8 = 1 << 0; // hay un byte esperando en la FIFO de entrada
 const LSR_THR_EMPTY: u8 = 1 << 5; // el registro de salida quedo libre
 
@@ -40,13 +41,22 @@ pub fn present() -> bool {
     unsafe { PRESENT }
 }
 
+/// Si cortaron la linea y todavia no se atendio.
+static mut BROKEN: bool = false;
+
 /// El estado de la linea.
 ///
 /// Se lee siempre por aca porque leerlo **borra** el aviso de que se perdio un
 /// byte, y ese numero se cuenta: un pedido incompleto sin explicacion es un
 /// misterio.
+///
+/// Por lo mismo se anota aca si cortaron la linea: leerlo tambien borra eso, y
+/// quien lee para escribir no puede comerse un aviso que es del que recibe.
 unsafe fn line_status() -> u8 {
     let s = inb(LSR);
+    if s & LSR_BREAK != 0 {
+        BROKEN = true;
+    }
     if s & LSR_OVERRUN != 0 {
         kernel_core::serial::missed();
     }
@@ -93,8 +103,11 @@ pub fn enable_rx_interrupt() {
     if !present() {
         return;
     }
-    // Bit 0 del registro de habilitacion: avisar cuando haya dato disponible.
-    unsafe { outb(IER, 0x01) };
+    // Bit 0 del registro de habilitacion: avisar cuando haya dato disponible. Bit 2:
+    // cuando pase algo en la linea, que es como llega el corte. Sin el, el corte no
+    // despertaba a nadie: se lo veia recien con el byte siguiente, y para entonces
+    // ya no se sabia cuales eran de antes y cuales de despues.
+    unsafe { outb(IER, 0x05) };
 }
 
 /// Levanta un byte si hay alguno esperando. No bloquea.
@@ -103,10 +116,20 @@ pub fn read_byte() -> Option<u8> {
         return None;
     }
     unsafe {
-        if line_status() & LSR_DATA_READY == 0 {
-            None
-        } else {
-            Some(inb(DATA))
+        loop {
+            let ready = line_status() & LSR_DATA_READY != 0;
+            if BROKEN {
+                // El corte deja un cero en la cola, que nadie mando, y puede haber
+                // algo de antes adelante. Se vacia entera: lo que siga al corte llega
+                // despues, porque el que corta espera un momento.
+                BROKEN = false;
+                while inb(LSR) & LSR_DATA_READY != 0 {
+                    inb(DATA);
+                }
+                kernel_core::serial::start_over();
+                continue;
+            }
+            return if ready { Some(inb(DATA)) } else { None };
         }
     }
 }

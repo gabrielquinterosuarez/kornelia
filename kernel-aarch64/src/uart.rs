@@ -59,6 +59,7 @@ const UARTIMSC: usize = 0x38; // que interrupciones estan permitidas
 const UARTICR: usize = 0x44; // limpiar interrupciones
 
 const DR_OVERRUN: u32 = 1 << 11; // se perdieron bytes antes de este
+const DR_BREAK: u32 = 1 << 10; // no es un byte: cortaron la línea
 /// Cuánto se espera a que haya lugar para un byte. Un puerto que el firmware dejó
 /// apagado no vacía nunca su cola, y esperarlo para siempre es no arrancar.
 const SPINS: u32 = 10_000_000;
@@ -104,20 +105,28 @@ pub fn clear_rx_interrupt() {
 /// Levanta un byte si hay alguno esperando. No bloquea.
 ///
 /// El registro de datos es de 32 bits, pero solo los 8 de abajo son el byte. De
-/// los de arriba, que son errores de la línea, se mira el que dice que se
-/// perdieron bytes: un pedido incompleto sin ese número es un misterio.
+/// los de arriba, que dicen cosas de la línea, se miran dos: que se perdieron bytes
+/// —un pedido incompleto sin ese número es un misterio— y que cortaron a propósito.
 pub fn read_byte() -> Option<u8> {
     if base() == 0 {
         return None;
     }
     unsafe {
-        if core::ptr::read_volatile(reg(UARTFR) as *const u32) & FR_RXFE != 0 {
-            return None;
+        loop {
+            if core::ptr::read_volatile(reg(UARTFR) as *const u32) & FR_RXFE != 0 {
+                return None;
+            }
+            let d = core::ptr::read_volatile(reg(UARTDR) as *const u32);
+            if d & DR_OVERRUN != 0 {
+                kernel_core::serial::missed();
+            }
+            if d & DR_BREAK != 0 {
+                // Viene en la cola como un cero con esta marca. El cero no se
+                // entrega: nadie lo mandó.
+                kernel_core::serial::start_over();
+                continue;
+            }
+            return Some(d as u8);
         }
-        let d = core::ptr::read_volatile(reg(UARTDR) as *const u32);
-        if d & DR_OVERRUN != 0 {
-            kernel_core::serial::missed();
-        }
-        Some(d as u8)
     }
 }

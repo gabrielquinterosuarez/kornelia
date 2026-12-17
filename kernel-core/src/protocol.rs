@@ -95,6 +95,14 @@ impl Intake {
         }
     }
 
+    /// Tira lo que hubiera a medias, y lo cuenta.
+    fn abandon(&mut self) {
+        if self.n > 0 {
+            self.clear();
+            serial::abandon();
+        }
+    }
+
     fn clear(&mut self) {
         self.n = 0;
         self.scanner.reset();
@@ -104,9 +112,8 @@ impl Intake {
     /// contador puede haber de silencio adentro de un pedido; sin reloj no se
     /// sabe, y no se abandona nada.
     pub(crate) fn push(&mut self, b: u8, now: u64, patience: Option<u64>) -> cbor::Step {
-        if self.n > 0 && patience.is_some_and(|most| now.wrapping_sub(self.last) > most) {
-            self.clear();
-            serial::abandon();
+        if patience.is_some_and(|most| now.wrapping_sub(self.last) > most) {
+            self.abandon();
         }
         self.last = now;
         if self.n == self.buf.len() {
@@ -215,7 +222,15 @@ pub fn serve<P: Platform>(p: &mut P, m: &Machine, hw: &Hardware, with_doorbell: 
         let intake = unsafe {
             match ORIGIN {
                 Origin::Mailbox => &mut *core::ptr::addr_of_mut!(FROM_MAILBOX),
-                _ => &mut *core::ptr::addr_of_mut!(FROM_CABLE),
+                _ => {
+                    let cable = &mut *core::ptr::addr_of_mut!(FROM_CABLE);
+                    // Este byte ya es posterior al corte: lo que hubiera a medias es
+                    // de antes.
+                    if serial::take_break() {
+                        cable.abandon();
+                    }
+                    cable
+                }
             }
         };
 
@@ -2284,7 +2299,11 @@ fn listen<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>) {
 /// silencio. Un pedido al que le falta un byte se ve como CBOR malformado o
 /// como una maquina colgada, y sin este numero es un misterio (P4).
 fn write_cable(w: &mut Writer<'_>) {
-    w.map(3);
+    w.map(4);
+    // Cuantas veces cortaron para arrancar de cero. Que la clave este es como el
+    // agente se entera de que puede hacerlo.
+    w.text("breaks");
+    w.uint(crate::serial::breaks());
     // Pedidos que quedaron por la mitad, por cualquiera de los dos canales.
     w.text("abandoned");
     w.uint(crate::serial::abandoned());

@@ -109,6 +109,43 @@ pub fn capacity() -> usize {
     SIZE - 1
 }
 
+/// Cuantas veces pidieron arrancar de cero, y si hay uno sin mirar.
+static mut BREAKS: u64 = 0;
+static mut BROKEN: bool = false;
+
+/// Del otro lado cortaron la linea a proposito: lo que estaba llegando no sigue.
+///
+/// Es la senal de *break* del puerto serie, y existe desde los teletipos: la linea
+/// se deja en cero mas de lo que dura un caracter, asi que **no es un byte** y no se
+/// puede confundir con ninguno. Por eso sirve para esto. Cualquier marca adentro de
+/// los datos podria venir adentro de un pedido —por ahi viaja codigo maquina—, que
+/// es lo mismo por lo que el cable va crudo (D26).
+///
+/// Lo usa quien se engancha sin saber en que quedo el anterior (D14): sin esto, lo
+/// primero que decia se le pegaba a medio pedido de otro. Y podia completarlo.
+///
+/// # Safety
+///
+/// Lo mismo que `push`.
+pub unsafe fn start_over() {
+    READ_AT = WRITE_AT;
+    BROKEN = true;
+    BREAKS += 1;
+}
+
+/// Si cortaron desde la ultima vez que se pregunto.
+///
+/// # Safety
+///
+/// Lo mismo que `pop`.
+pub unsafe fn take_break() -> bool {
+    core::mem::replace(&mut *core::ptr::addr_of_mut!(BROKEN), false)
+}
+
+pub fn breaks() -> u64 {
+    unsafe { BREAKS }
+}
+
 /// Pedidos que quedaron por la mitad y se descartaron.
 ///
 /// Pasa cuando el que hablaba se fue en el medio. Se cuentan por lo mismo que los
