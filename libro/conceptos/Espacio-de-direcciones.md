@@ -85,7 +85,7 @@ Lo que se aprende leyendo un mapa entero: un solo ejecutable aparece en tres o c
 | **Decisiones** | D12 (identity map), D13 (un solo agente), D27 (dos vistas del mismo mapa) |
 | **Dónde vive** | El plan en `kernel-core/src/paging.rs:30#pub const GIB: u64 = 1 << 30;`; los reclamos en `kernel-core/src/claims.rs:177#pub fn claim` |
 
-**Hay un solo espacio de direcciones y es el identity map** (D12): virtual igual a física. Todos los núcleos comparten la misma raíz —`core.claim` arranca núcleos, no espacios— y en aarch64 la mitad alta ni se recorre: `TTBR1_EL1` está apagado a propósito (`kernel-aarch64/src/paging.rs:326#EPD1: nadie camina por TTBR1`).
+**Hay un solo espacio de direcciones y es el identity map** (D12): virtual igual a física. Todos los núcleos comparten la misma raíz —`core.claim` arranca núcleos, no espacios— y en aarch64 la mitad alta ni se recorre: `TTBR1_EL1` está apagado a propósito (`kernel-aarch64/src/paging.rs:338#EPD1: nadie camina por TTBR1`).
 
 **Y no hay procesos** (D13), así que no hay `mm_struct` porque no hay a quién asignárselo. Lo que hay es una **tabla de reclamos**, y no es lo mismo: no cambia lo que se puede nombrar, anota quién pidió qué. Se mira con `describe {what:["claims"]}` y cada reclamo trae `handle`, `start`, `bytes`, `kind`, `caching` y `user` — que es lo más parecido a `/proc/self/maps` que hay acá, y **no** es un mapa: es un registro de pedidos.
 

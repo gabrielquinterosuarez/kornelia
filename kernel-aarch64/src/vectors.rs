@@ -149,19 +149,19 @@ core::arch::global_asm!(
 VECTORES:
     ENTRY vec_common   // mismo EL, SP0:  sincronica
     ENTRY vec_irq      //                 IRQ  <- durante un exec entra aca
-    ENTRY vec_common   //                 FIQ
+    ENTRY vec_fiq      //                 FIQ
     ENTRY vec_common   //                 SError
     ENTRY vec_common   // mismo EL, SPx:  sincronica
     ENTRY vec_irq      //                 IRQ  <- y aca si corre el kernel
-    ENTRY vec_common   //                 FIQ
+    ENTRY vec_fiq      //                 FIQ
     ENTRY vec_common   //                 SError
     ENTRY vec_lower    // EL mas bajo, 64 bits: sincronica  <- la ventanilla
     ENTRY vec_irq      //                       IRQ
-    ENTRY vec_common   //                       FIQ
+    ENTRY vec_fiq      //                       FIQ
     ENTRY vec_common   //                       SError
     ENTRY vec_common   // EL mas bajo, 32 bits: sincronica
     ENTRY vec_irq      //                       IRQ
-    ENTRY vec_common   //                       FIQ
+    ENTRY vec_fiq      //                       FIQ
     ENTRY vec_common   //                       SError
 
 // Una excepcion sincronica que llega desde EL0 puede ser dos cosas muy
@@ -211,6 +211,14 @@ vec_irq:
     bl irq_rust
     RESTORE_ALL
     eret
+
+// Lo mismo por la otra linea, que tiene su propia mascara.
+vec_fiq:
+    SAVE_ALL
+    mov x0, sp
+    bl fiq_rust
+    RESTORE_ALL
+    eret
 "#
 );
 
@@ -220,6 +228,20 @@ extern "C" fn irq_rust(m: &mut Frame) {
     // SAFETY: corre con los timbres cerrados por el hardware, asi que nadie mas
     // esta adentro del reparto.
     unsafe { crate::irq::dispatch(m) }
+}
+
+/// Lo que llama `vec_fiq`.
+#[no_mangle]
+extern "C" fn fiq_rust(m: &mut Frame) {
+    // SAFETY: lo mismo.
+    unsafe { crate::irq::dispatch_second_line(m) }
+}
+
+impl Frame {
+    /// Donde estaba ejecutando.
+    pub fn pc(&self) -> u64 {
+        self.elr
+    }
 }
 
 /// Le cambia el destino al `eret`: en vez de volver al codigo del agente, vuelve

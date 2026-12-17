@@ -38,6 +38,8 @@ pub enum Cause {
     Protection,
     /// Un fault mientras se atendia otro fault.
     Double,
+    /// No fallo: tardo mas de lo que el agente dijo que podia tardar.
+    Deadline,
     /// La maquina informo algo que este kernel no sabe traducir. El numero
     /// crudo viaja igual en `raw`, sin inventarle significado (P4).
     Unknown,
@@ -55,6 +57,7 @@ impl Cause {
             Cause::Alignment => "alignment",
             Cause::Protection => "protection",
             Cause::Double => "double-fault",
+            Cause::Deadline => "deadline",
             Cause::Unknown => "unknown",
         }
     }

@@ -56,9 +56,27 @@ pub const IST_FAULTS: u8 = 1;
 /// fault le pise el marco.
 pub const IST_IRQ: u8 = 2;
 
-/// Cuantas pilas propias tiene cada nucleo: las dos de la IST y la de la
-/// ventanilla, que no es de la IST sino la de `RSP0`.
-const IST_STACKS: usize = 3;
+/// Cuantas pilas propias tiene cada nucleo: las dos de la IST, la de la
+/// ventanilla, que no es de la IST sino la de `RSP0`, y la de los timbres que
+/// entran encima de otro.
+const IST_STACKS: usize = 4;
+
+/// Cambia la pila por la que entran los timbres de **este** nucleo.
+///
+/// Con la IST el CPU arranca siempre desde la misma punta: un timbre que entra
+/// mientras se atiende otro le pisaria el marco. Mientras corre un handler con
+/// plazo eso puede pasar, asi que se le da otra.
+///
+/// # Safety
+///
+/// Con los timbres cerrados, y volviendola a su lugar antes de terminar.
+pub unsafe fn nest_interrupts(nested: bool) {
+    let slot = crate::percpu::slot();
+    let stacks = core::ptr::addr_of!(EXCEPTION_STACKS) as u64;
+    let which = slot * IST_STACKS + if nested { 4 } else { 2 };
+    let tss = &mut (*core::ptr::addr_of_mut!(TSS_PER_CORE))[slot];
+    tss.ist[(IST_IRQ - 1) as usize] = stacks + (which * STACK_SIZE) as u64;
+}
 
 /// 16 KiB. Solo tiene que aguantar el marco de excepcion y lo que use el
 /// handler, que trabaja sobre buffers estaticos y no sobre la pila.

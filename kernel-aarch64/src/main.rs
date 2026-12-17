@@ -4,8 +4,10 @@
 #![no_main]
 
 mod exec;
+mod gic;
 mod guarded;
 mod irq;
+mod its;
 mod vectors;
 mod paging;
 mod percpu;
@@ -117,9 +119,9 @@ impl Platform for AArch64 {
     fn set_interrupts(&mut self, on: bool) {
         unsafe {
             if on {
-                core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+                core::arch::asm!("msr daifclr, #3", options(nomem, nostack));
             } else {
-                core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+                core::arch::asm!("msr daifset, #3", options(nomem, nostack));
             }
         }
     }
@@ -219,9 +221,9 @@ impl Platform for AArch64 {
         hw: &kernel_core::acpi::Hardware,
         slot: usize,
         raw: bool,
-    ) -> Result<(u32, kernel_core::channel::Doorbell), kernel_core::handlers::Error> {
-        let _ = hw;
-        irq::install_msi(hw, slot, raw)
+        device: Option<u32>,
+    ) -> Result<kernel_core::platform::Message, kernel_core::handlers::Error> {
+        irq::install_msi(hw, slot, raw, device)
     }
 
     unsafe fn install_deadline(&mut self) -> Result<(), &'static str> {
@@ -232,8 +234,17 @@ impl Platform for AArch64 {
         irq::deadline_ready()
     }
 
-    /// Todavia no: el FIQ pide reconfigurar los grupos del GIC.
-    const CAN_STOP_CORES: bool = false;
+    fn controller_access(&self) -> kernel_core::channel::How {
+        if gic::version() == 3 {
+            kernel_core::channel::How::Register
+        } else {
+            kernel_core::channel::How::Memory
+        }
+    }
+
+    fn can_stop_cores(&self) -> bool {
+        gic::has_second_line()
+    }
 
     const EXEC_INITIAL: &'static [&'static str] = exec::INITIAL;
 

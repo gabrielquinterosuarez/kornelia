@@ -4,7 +4,7 @@
 //! kernel no sabe sobre qué silicio corre.
 
 use crate::acpi::Hardware;
-use crate::channel::Doorbell;
+use crate::channel::{Doorbell, How};
 use crate::handlers;
 use crate::cores;
 use crate::fault::{Fault, Outcome};
@@ -65,6 +65,17 @@ pub fn wait_until<P: Platform>(p: &mut P, ms: u64, rounds: u64, mut done: impl F
         core::hint::spin_loop();
     }
     true
+}
+
+/// Una interrupción que un aparato dispara escribiendo.
+pub struct Message {
+    /// El número que tocó.
+    pub interrupt: u32,
+    /// Dónde tiene que escribir el aparato, y qué.
+    pub address: u64,
+    pub data: u32,
+    /// Cómo hacerla sonar a mano.
+    pub trigger: Doorbell,
 }
 
 pub trait Platform {
@@ -557,7 +568,14 @@ pub trait Platform {
     /// Si esta máquina **tiene** esa línea. Se pregunta en vez de intentarlo:
     /// mandar la interrupción a un núcleo inventado para ver qué pasa sería
     /// justo la clase de prueba que rompe algo.
-    const CAN_STOP_CORES: bool;
+    ///
+    /// No es de la arquitectura sino de **esta** máquina: en aarch64 depende de qué
+    /// controlador de interrupciones traiga.
+    fn can_stop_cores(&self) -> bool;
+
+    /// Cómo se le habla al controlador de interrupciones de este núcleo. Al agente
+    /// le hace falta para avisar "ya atendí" desde un handler crudo.
+    fn controller_access(&self) -> How;
 
     /// Programa el reloj de **este** núcleo para que avise en ese instante, o lo
     /// desarma con `None`.
@@ -597,9 +615,15 @@ pub trait Platform {
     /// **El número lo elige el kernel**, no el agente: es un recurso de la
     /// máquina y el agente no tiene cómo saber cuál está libre. Devuelve cuál
     /// tocó y, sobre todo, **la escritura que lo dispara** — que es lo que el
-    /// agente le va a poner al aparato en su registro de MSI. La misma
-    /// información sirve para las dos cosas: configurarlo y hacerlo sonar a
-    /// mano para probar el handler antes de que el aparato hable.
+    /// agente le va a poner al aparato en su registro de MSI.
+    ///
+    /// Y aparte, cómo hacerla sonar a mano para probar el handler antes de que el
+    /// aparato hable. No siempre es la misma escritura, y hay máquinas donde no se
+    /// puede: ahí la lista viene vacía.
+    ///
+    /// `device` es el número con el que el bus nombra al aparato. Solo hace falta
+    /// donde el controlador mira quién escribió; si hace falta y no está, se
+    /// contesta eso.
     ///
     /// # Safety
     ///
@@ -609,7 +633,8 @@ pub trait Platform {
         hw: &Hardware,
         slot: usize,
         raw: bool,
-    ) -> Result<(u32, Doorbell), handlers::Error>;
+        device: Option<u32>,
+    ) -> Result<Message, handlers::Error>;
 
     /// Instala el aviso de plazo. Va en el arranque, con los otros timbres.
     ///

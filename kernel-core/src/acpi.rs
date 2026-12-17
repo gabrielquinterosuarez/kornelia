@@ -25,8 +25,9 @@
 
 use crate::tables::Acpi as Rsdp;
 
-/// Cuantos nucleos se pueden anotar.
-const MAX_CPUS: usize = 256;
+/// Cuantos nucleos se pueden anotar. Las tablas listan tambien los lugares vacios,
+/// asi que hacen falta bastantes mas que los nucleos que hay.
+const MAX_CPUS: usize = 1024;
 /// Cuantas firmas de tabla se recuerdan para informarlas.
 const MAX_SIGNATURES: usize = 64;
 
@@ -54,8 +55,100 @@ pub struct Interrupts {
     pub address: u64,
     /// Version, cuando la maquina la informa. Cero si no.
     pub version: u32,
-    /// En aarch64, la parte del GIC que mira cada nucleo. Cero en x86_64.
+    /// En aarch64, la parte del GIC que mira cada nucleo. Cero en x86_64, y en un
+    /// GICv3: ahi esa parte son registros del procesador y no memoria.
     pub cpu_interface: u64,
+    /// En un GICv3, donde estan los **redistribuidores**: la parte del controlador
+    /// que hay una por nucleo. Son tramos, cada uno con varios adentro.
+    pub redistributors: &'static [Span],
+}
+
+/// Un tramo de memoria, como lo dice la tabla.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Span {
+    pub base: u64,
+    pub bytes: u64,
+}
+
+/// Un ITS: el aparato de un GICv3 que recibe la escritura de un dispositivo y la
+/// convierte en interrupcion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Its {
+    /// Con que numero lo nombra la tabla que dice quien le habla.
+    pub id: u64,
+    pub base: u64,
+}
+
+/// Con que numero llega un aparato del bus a otro lado de la maquina.
+///
+/// El bus nombra a un aparato con bus, dispositivo y funcion; el IOMMU y el que
+/// recibe las interrupciones lo ven llegar con **otro** numero, y cual es lo dice
+/// la maquina por tramos. En la maquina de prueba coinciden, que es justo lo que
+/// hace facil olvidarse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Route {
+    /// El primer numero del bus que cubre este tramo, y cuantos.
+    pub first: u32,
+    pub count: u32,
+    /// A quien le llega: la direccion de un SMMU, o el numero de un ITS.
+    pub target: u64,
+    /// Con que numero llega el primero.
+    pub to: u32,
+}
+
+/// A quien le llega ese aparato, y con que numero.
+pub fn route(routes: &[Route], device: u32) -> Option<(u64, u32)> {
+    routes
+        .iter()
+        .find(|r| device.checked_sub(r.first).is_some_and(|d| d < r.count))
+        .map(|r| (r.target, r.to.wrapping_add(device - r.first)))
+}
+
+const MAX_SPANS: usize = 256;
+const MAX_ITS: usize = 16;
+const MAX_ROUTES: usize = 64;
+static mut SPANS: [Span; MAX_SPANS] = [Span { base: 0, bytes: 0 }; MAX_SPANS];
+static mut ITS: [Its; MAX_ITS] = [Its { id: 0, base: 0 }; MAX_ITS];
+const NO_ROUTE: Route = Route { first: 0, count: 0, target: 0, to: 0 };
+static mut STREAMS: [Route; MAX_ROUTES] = [NO_ROUTE; MAX_ROUTES];
+static mut SENDERS: [Route; MAX_ROUTES] = [NO_ROUTE; MAX_ROUTES];
+
+/// Guarda una lista en su estatico y la devuelve prestada.
+///
+/// # Safety
+///
+/// Pisa lo que habia. Solo mientras se lee la descripcion de la maquina.
+unsafe fn keep<T: Copy, const N: usize>(
+    place: *mut [T; N],
+    what: Kind,
+    found: impl Iterator<Item = T>,
+) -> &'static [T] {
+    let mut n = 0;
+    for x in found {
+        if n < N {
+            (*place)[n] = x;
+            n += 1;
+        } else {
+            note_dropped(what);
+        }
+    }
+    core::slice::from_raw_parts(place as *const T, n)
+}
+
+pub unsafe fn keep_spans(found: impl Iterator<Item = Span>) -> &'static [Span] {
+    keep(core::ptr::addr_of_mut!(SPANS), Kind::Redistributor, found)
+}
+pub unsafe fn keep_its(found: impl Iterator<Item = Its>) -> &'static [Its] {
+    keep(core::ptr::addr_of_mut!(ITS), Kind::Its, found)
+}
+pub unsafe fn keep_streams(found: impl Iterator<Item = Route>) -> &'static [Route] {
+    keep(core::ptr::addr_of_mut!(STREAMS), Kind::Route, found)
+}
+pub unsafe fn keep_senders(found: impl Iterator<Item = Route>) -> &'static [Route] {
+    keep(core::ptr::addr_of_mut!(SENDERS), Kind::Route, found)
 }
 
 /// Como se le pide al firmware que arranque un nucleo, en aarch64.
@@ -209,26 +302,32 @@ pub enum Kind {
     IoApic,
     PcieSegment,
     Iommu,
+    Redistributor,
+    Its,
+    Route,
 }
+
+const KINDS: usize = 7;
 
 /// Cuanto quedo afuera de cada cosa, en el orden de `DROPPED_NAMES`.
 ///
 /// Los arreglos del kernel tienen un tope y las maquinas no. Recortar sin decirlo
 /// era informar una maquina mas chica que la que hay (P4).
-static mut DROPPED: [u32; 4] = [0; 4];
-pub const DROPPED_NAMES: [&str; 4] = ["cpus", "ioapics", "pcie_segments", "iommus"];
+static mut DROPPED: [u32; KINDS] = [0; KINDS];
+pub const DROPPED_NAMES: [&str; KINDS] =
+    ["cpus", "ioapics", "pcie_segments", "iommus", "redistributors", "its", "routes"];
 
 /// Anota que algo no entro.
 pub fn note_dropped(what: Kind) {
     unsafe { (*core::ptr::addr_of_mut!(DROPPED))[what as usize] += 1 };
 }
 
-pub fn dropped() -> [u32; 4] {
+pub fn dropped() -> [u32; KINDS] {
     unsafe { DROPPED }
 }
 
 pub fn forget_dropped() {
-    unsafe { DROPPED = [0; 4] };
+    unsafe { DROPPED = [0; KINDS] };
 }
 
 /// Por donde un aparato dispara una interrupcion **escribiendo en memoria**.
@@ -284,6 +383,13 @@ pub struct Hardware {
     /// Por donde un aparato dispara una interrupcion escribiendo en memoria, en
     /// las maquinas donde hace falta un aparato en el medio (aarch64).
     pub msi: Option<MsiFrame>,
+    /// Lo mismo en un GICv3, que son otros aparatos.
+    pub its: &'static [Its],
+    /// Con que numero ve cada SMMU a cada aparato del bus. Vacio quiere decir que
+    /// la maquina no lo dice.
+    pub streams: &'static [Route],
+    /// Y con que numero lo ve cada ITS.
+    pub senders: &'static [Route],
     /// Un contador de frecuencia **fija y conocida**, para calibrar el de la
     /// arquitectura (deuda 17).
     ///
@@ -311,6 +417,9 @@ impl Hardware {
             serial: None,
             iommu: None,
             msi: None,
+            its: &[],
+            streams: &[],
+            senders: &[],
             timer: None,
             signatures: &[],
         }
@@ -446,7 +555,12 @@ pub unsafe fn read(rsdp: &Rsdp) -> Hardware {
             b"SPCR" => hw.serial = read_spcr(table, length),
             b"MCFG" => hw.pcie = read_mcfg(table, length),
             b"DMAR" => hw.iommu = read_dmar(table, length),
-            b"IORT" => hw.iommu = read_iort(table, length),
+            b"IORT" => {
+                hw.iommu = read_iort(table, length);
+                let pairs = || iort_pairs(table, length);
+                hw.streams = keep_streams(pairs().filter_map(|(r, smmu)| smmu.then_some(r)));
+                hw.senders = keep_senders(pairs().filter_map(|(r, smmu)| (!smmu).then_some(r)));
+            }
             b"FACP" => {
                 hw.psci = read_fadt(table, length);
                 hw.timer = read_fadt_timer(table, length);
@@ -516,6 +630,7 @@ unsafe fn read_madt(
                         address: apic_local,
                         version: 0,
                         cpu_interface: 0,
+                        redistributors: &[],
                     });
                 }
             }
@@ -560,6 +675,7 @@ unsafe fn read_madt(
                         address: apic_local,
                         version: 0,
                         cpu_interface: 0,
+                        redistributors: &[],
                     });
                 }
             }
@@ -608,6 +724,9 @@ unsafe fn read_madt(
                 }
             }
 
+            // 14: un tramo de redistribuidores de un GICv3. 15: un ITS. Se juntan
+            // abajo, recorriendo de nuevo, porque son listas.
+
             // 12: GICD, el distribuidor. Es el equivalente ARM del APIC.
             12 => {
                 if len >= 24 {
@@ -616,6 +735,7 @@ unsafe fn read_madt(
                         address: u64_at(table, off + 8),
                         version: u8_at(table, off + 20) as u32,
                         cpu_interface: 0,
+                        redistributors: &[],
                     });
                 }
             }
@@ -625,9 +745,47 @@ unsafe fn read_madt(
         off += len;
     }
 
+    hw.its = keep_its(madt_entries(table, length).filter(|(_, k, len)| *k == 15 && *len >= 16).map(
+        |(off, _, _)| Its { id: u32_at(table, off + 4) as u64, base: u64_at(table, off + 8) },
+    ));
     if let Some(i) = hw.interrupts.as_mut().filter(|i| i.kind == "gic") {
         i.cpu_interface = cpu_interface;
+        // Los redistribuidores vienen de una de dos formas: por tramos, o uno por
+        // nucleo adentro de la entrada de cada uno.
+        i.redistributors = keep_spans(
+            madt_entries(table, length)
+                .filter(|(_, k, len)| *k == 14 && *len >= 16)
+                .map(|(off, _, _)| Span {
+                    base: u64_at(table, off + 4),
+                    bytes: u32_at(table, off + 12) as u64,
+                }),
+        );
+        if i.redistributors.is_empty() {
+            i.redistributors = keep_spans(
+                madt_entries(table, length)
+                    .filter(|(_, k, len)| *k == 11 && *len >= 76)
+                    .map(|(off, _, _)| Span { base: u64_at(table, off + 60), bytes: 0x2_0000 })
+                    .filter(|s| s.base != 0),
+            );
+        }
     }
+}
+
+/// Las entradas de la MADT: donde empieza cada una, de que tipo es, cuanto mide.
+unsafe fn madt_entries(table: u64, length: usize) -> impl Iterator<Item = (usize, u8, usize)> {
+    let mut off = HEADER + 8;
+    core::iter::from_fn(move || {
+        if off + 2 > length {
+            return None;
+        }
+        let (here, kind, len) = (off, u8_at(table, off), u8_at(table, off + 1) as usize);
+        // Una entrada de largo cero haria girar el bucle para siempre.
+        if len < 2 || here + len > length {
+            return None;
+        }
+        off += len;
+        Some((here, kind, len))
+    })
 }
 
 fn add_cpu(cpus: &mut [Cpu; MAX_CPUS], n: &mut usize, c: Cpu) {
@@ -836,6 +994,102 @@ unsafe fn read_iort(table: u64, length: usize) -> Option<Iommu> {
         None
     });
     Iommu::from_units("smmuv3", 0, units)
+}
+
+/// Un nodo de la IORT: donde empieza, de que tipo es, cuanto mide. `None` si ahi no
+/// hay uno que entre en la tabla.
+unsafe fn iort_node(table: u64, length: usize, at: usize) -> Option<(u8, usize)> {
+    if at < HEADER || at + 16 > length {
+        return None;
+    }
+    let size = u16_at(table, at + 1) as usize;
+    (size >= 16 && at + size <= length).then(|| (u8_at(table, at), size))
+}
+
+/// Los tramos de numeros de un nodo: del primero, cuantos, a cual, y a que nodo.
+unsafe fn iort_maps(
+    table: u64,
+    length: usize,
+    node: usize,
+) -> impl Iterator<Item = (u32, u32, u32, usize)> {
+    let (n, at) = match iort_node(table, length, node) {
+        Some((_, size)) => {
+            let at = u32_at(table, node + 12) as usize;
+            (u32_at(table, node + 8) as usize, if at < size { at } else { size })
+        }
+        None => (0, 0),
+    };
+    (0..n).map(move |i| node + at + i * 20).take_while(move |m| m + 20 <= length).filter_map(
+        move |m| {
+            // Bit 0: es el numero del propio aparato y no un tramo de los que pasan
+            // por el.
+            if u32_at(table, m + 16) & 1 != 0 {
+                return None;
+            }
+            Some((
+                u32_at(table, m),
+                // La tabla guarda cuantos **menos uno**.
+                u32_at(table, m + 4).saturating_add(1),
+                u32_at(table, m + 8),
+                u32_at(table, m + 12) as usize,
+            ))
+        },
+    )
+}
+
+/// De cada aparato del bus, con que numero llega al SMMU (`true`) y al ITS
+/// (`false`). Son dos saltos: el bus le habla al SMMU, y el SMMU al ITS.
+unsafe fn iort_pairs(table: u64, length: usize) -> impl Iterator<Item = (Route, bool)> {
+    let count = u32_at(table, HEADER) as usize;
+    let mut off = u32_at(table, HEADER + 4) as usize;
+    let mut left = count;
+    let nodes = core::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        left -= 1;
+        let here = off;
+        let (kind, size) = iort_node(table, length, here)?;
+        off += size;
+        Some((here, kind, size))
+    });
+    // Tipo 2: la raiz de un bus PCI. Del segmento cero, que es el que se maneja.
+    nodes
+        .filter(move |(at, kind, size)| *kind == 2 && *size >= 32 && u32_at(table, at + 28) == 0)
+        .flat_map(move |(at, _, _)| iort_maps(table, length, at))
+        .flat_map(move |(first, count, to, next)| {
+            let kind = iort_node(table, length, next).map(|(k, _)| k);
+            let here = match kind {
+                Some(4) if next + 24 <= length => Some((
+                    Route { first, count, target: u64_at(table, next + 16), to },
+                    true,
+                )),
+                Some(0) => its_of(table, length, next)
+                    .map(|target| (Route { first, count, target, to }, false)),
+                _ => None,
+            };
+            // Lo que sale del SMMU, recortado a lo que entro por este tramo.
+            let beyond = iort_maps(table, length, if kind == Some(4) { next } else { 0 })
+                .filter_map(move |(from, n, out, last)| {
+                    let start = from.max(to);
+                    let end = from.saturating_add(n).min(to.saturating_add(count));
+                    let target = its_of(table, length, last).filter(|_| start < end)?;
+                    let r = Route {
+                        first: first + (start - to),
+                        count: end - start,
+                        target,
+                        to: out + (start - from),
+                    };
+                    Some((r, false))
+                });
+            here.into_iter().chain(beyond)
+        })
+}
+
+/// El numero del ITS de un nodo de ese tipo. Puede listar varios; alcanza con uno.
+unsafe fn its_of(table: u64, length: usize, at: usize) -> Option<u64> {
+    let (kind, size) = iort_node(table, length, at)?;
+    (kind == 0 && size >= 24 && u32_at(table, at + 16) > 0).then(|| u32_at(table, at + 20) as u64)
 }
 
 unsafe fn read_mcfg(table: u64, length: usize) -> Option<Pcie> {

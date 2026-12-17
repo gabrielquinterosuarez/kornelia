@@ -117,7 +117,7 @@ exec_trampoline:
     ldr  x30, [x30, #312]             // entry
     // Hasta aca, con los timbres cerrados: un corte pedido recien entra cuando
     // ya hay a donde desviar.
-    msr  daifclr, #2
+    msr  daifclr, #3
     blr  x30
 
     // Volvio solo. Se fotografian los registros, y hace falta uno libre para
@@ -152,7 +152,7 @@ exec_trampoline:
     str  x9,       [x10, #(33 * 8)]   // pstate
 
     // Recien ahora se vuelve a la pila del kernel y se desarma.
-    msr  daifset, #2
+    msr  daifset, #3
     msr  spsel, #1
     mrs  x9,  tpidr_el1
     str  xzr, [x9, #0]
@@ -173,7 +173,7 @@ exec_supervised:
     // que usa el `eret` son unicos, y una interrupcion entre escribirlos y usarlos
     // los pisaba. El codigo del agente no llegaba a correr.
     mrs  x9,  daif
-    bic  x9,  x9, #(1 << 7)
+    bic  x9,  x9, #(3 << 6)
     msr  spsr_el1, x9
 
     // Y los registros que pidio el agente, recien ahora: ELR_EL1 ya tiene la
@@ -432,7 +432,7 @@ pub unsafe fn run(
     // haya a donde desviar no encuentra que cortar; asi queda esperando y entra
     // con el codigo ya corriendo. Y el que llego **antes** de cerrarlos dejo su
     // marca, que se mira ahora.
-    core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+    core::arch::asm!("msr daifset, #3", options(nomem, nostack));
     if kernel_core::work::cancelled_before_start(slot) {
         return Outcome { faulted: false, cancelled: true, regs, fault: None };
     }

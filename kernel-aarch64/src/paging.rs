@@ -191,6 +191,18 @@ pub unsafe fn leave_hypervisor_level(m: &Machine) {
         "mov  {t}, #0x33ff",
         "msr  cptr_el2, {t}",
         "msr  hstr_el2, xzr",
+        // Los registros del GICv3, si los hay: sin esto, tocarlos desde EL1 es un
+        // fault.
+        "mrs  {t}, id_aa64pfr0_el1",
+        "ubfx {t}, {t}, #24, #4",
+        "cbz  {t}, 3f",
+        "mrs  {t}, S3_4_C12_C9_5",       // ICC_SRE_EL2
+        "orr  {t}, {t}, #1",
+        "orr  {t}, {t}, #8",
+        "msr  S3_4_C12_C9_5, {t}",
+        "isb",
+        "msr  S3_4_C12_C11_0, xzr",      // ICH_HCR_EL2
+        "3:",
         "mrs  {t}, midr_el1",
         "msr  vpidr_el2, {t}",
         "mrs  {t}, mpidr_el1",

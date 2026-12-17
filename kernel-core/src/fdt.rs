@@ -37,7 +37,7 @@
 //! celdas de 32 bits cada una anda en QEMU y falla en la mitad de las placas
 //! reales, que es exactamente la clase de suposicion que P4 viene a sacar.
 
-use crate::acpi::{Cpu, Hardware, Interrupts, Iommu, Pcie, Psci, Serial};
+use crate::acpi::{self, Cpu, Hardware, Interrupts, Iommu, Its, Pcie, Psci, Route, Serial, Span};
 
 /// Lo primero que tiene todo device tree. Si no esta, no es uno.
 const MAGIC: u32 = 0xd00d_feed;
@@ -53,6 +53,7 @@ const END: u32 = 9;
 /// tenerlos a todos para poder elegir el que el arbol dice que es la consola.
 const MAX_ALIASES: usize = 32;
 const MAX_SERIALS: usize = 16;
+const MAX_ITS: usize = 8;
 
 /// Hasta cuantos nodos de profundidad se recorre.
 ///
@@ -61,7 +62,7 @@ const MAX_SERIALS: usize = 16;
 /// falta el espacio.
 const MAX_DEPTH: usize = 24;
 
-const MAX_CPUS: usize = 256;
+const MAX_CPUS: usize = 1024;
 static mut CPUS: [Cpu; MAX_CPUS] = [Cpu { id: 0, uid: 0, enabled: false }; MAX_CPUS];
 
 /// Cuantos nombres de nodo se recuerdan para informarlos.
@@ -157,6 +158,14 @@ struct Node {
     /// El rango de interrupciones de un frame de MSI, si el arbol lo dice.
     msi_base: u32,
     msi_count: u32,
+    /// Con que numero lo nombran los demas nodos.
+    phandle: u32,
+    /// Cuantos tramos de redistribuidores trae un GICv3.
+    redistributors: u32,
+    /// En un bus PCI, con que numero llega cada aparato al IOMMU y a quien recibe
+    /// las interrupciones. Son tramos: del primero, a que nodo, a cual, cuantos.
+    iommu_map: (u64, u32),
+    msi_map: (u64, u32),
     /// Su nombre, para poder buscarlo por ruta.
     name: (u64, u32),
     /// Si el nodo se llama como uno que nos interesa por el nombre y no por la
@@ -185,6 +194,10 @@ impl Node {
             disabled: false,
             msi_base: 0,
             msi_count: 0,
+            phandle: 0,
+            redistributors: 1,
+            iommu_map: (0, 0),
+            msi_map: (0, 0),
             name: (0, 0),
             kind: Kind::Other,
         }
@@ -352,6 +365,14 @@ pub unsafe fn read(blob: u64) -> Hardware {
                     node.msi_base = be32(value);
                 } else if named(strings_at, name_off, "arm,msi-num-spis") && len >= 4 {
                     node.msi_count = be32(value);
+                } else if named(strings_at, name_off, "phandle") && len >= 4 {
+                    node.phandle = be32(value);
+                } else if named(strings_at, name_off, "#redistributor-regions") && len >= 4 {
+                    node.redistributors = be32(value);
+                } else if named(strings_at, name_off, "iommu-map") {
+                    node.iommu_map = (value, len);
+                } else if named(strings_at, name_off, "msi-map") {
+                    node.msi_map = (value, len);
                 } else if named(strings_at, name_off, "#address-cells") && len >= 4 {
                     node.address_cells = be32(value);
                 } else if named(strings_at, name_off, "#size-cells") && len >= 4 {
@@ -376,8 +397,26 @@ pub unsafe fn read(blob: u64) -> Hardware {
     hw.signatures =
         core::slice::from_raw_parts(core::ptr::addr_of!(NAMES) as *const [u8; 4], n_names);
     hw.serial = seen.the_console();
-    hw.iommu = Iommu::from_units("smmuv3", 0, seen.smmus[..seen.n_smmus].iter().copied());
+    let smmus = &seen.smmus[..seen.n_smmus];
+    hw.iommu = Iommu::from_units("smmuv3", 0, smmus.iter().map(|(_, base)| *base));
+    // Recien ahora: un tramo nombra a su destino, que puede venir despues.
+    hw.streams = acpi::keep_streams(routes(seen.iommu_map, smmus));
+    hw.senders = acpi::keep_senders(routes(seen.msi_map, &seen.its[..seen.n_its]));
+    hw.its = acpi::keep_its(
+        seen.its[..seen.n_its].iter().map(|(_, base)| Its { id: *base, base: *base }),
+    );
     hw
+}
+
+/// Los tramos de una de esas listas, cambiando el nombre del destino por su
+/// direccion. Los que apuntan a un aparato que no se conoce se saltean.
+unsafe fn routes(list: (u64, u32), known: &[(u32, u64)]) -> impl Iterator<Item = Route> + '_ {
+    let (at, len) = list;
+    (0..len as u64 / 16).filter_map(move |i| {
+        let e = at + i * 16;
+        let target = known.iter().find(|(name, _)| *name == be32(e + 4))?.1;
+        Some(Route { first: be32(e), count: be32(e + 12), target, to: be32(e + 8) })
+    })
 }
 
 /// Lo que hay que haber visto entero para poder decidir.
@@ -385,8 +424,14 @@ struct Seen {
     /// Cada puerto serie, con el nombre de su nodo.
     serials: [(Option<Serial>, (u64, u32)); MAX_SERIALS],
     n_serials: usize,
-    smmus: [u64; crate::acpi::MAX_IOMMUS],
+    /// Con que numero los nombra el arbol, y donde estan.
+    smmus: [(u32, u64); crate::acpi::MAX_IOMMUS],
     n_smmus: usize,
+    its: [(u32, u64); MAX_ITS],
+    n_its: usize,
+    /// Las dos listas del bus PCI que se maneja.
+    iommu_map: (u64, u32),
+    msi_map: (u64, u32),
     /// Nombre del apodo, y la ruta que abrevia.
     aliases: [(u64, u64, u32); MAX_ALIASES],
     n_aliases: usize,
@@ -399,8 +444,12 @@ impl Seen {
         Self {
             serials: [(None, (0, 0)); MAX_SERIALS],
             n_serials: 0,
-            smmus: [0; crate::acpi::MAX_IOMMUS],
+            smmus: [(0, 0); crate::acpi::MAX_IOMMUS],
             n_smmus: 0,
+            its: [(0, 0); MAX_ITS],
+            n_its: 0,
+            iommu_map: (0, 0),
+            msi_map: (0, 0),
             aliases: [(0, 0, 0); MAX_ALIASES],
             n_aliases: 0,
             console: (0, 0),
@@ -527,15 +576,42 @@ unsafe fn interpret(
                 } else {
                     0
                 };
+                let each = cells as u64 * 4;
+                let regions = if version == 3 { node.redistributors as u64 } else { 0 };
+                let regions = (1..=regions).take_while(|i| (i + 1) * each <= len as u64);
+                let redistributors = acpi::keep_spans(regions.filter_map(|i| {
+                    let e = at + i * each;
+                    Some(Span {
+                        base: seen_by_cpu(above, cells_at(e, parent.address_cells))?,
+                        bytes: cells_at(e + parent.address_cells as u64 * 4, parent.size_cells),
+                    })
+                }));
                 hw.interrupts = Some(Interrupts {
                     kind: "gic",
                     address,
                     version,
                     cpu_interface: second,
+                    redistributors,
                 });
             }
             return;
         }
+    }
+
+    // Lo mismo en un GICv3: el aparato que convierte la escritura en interrupcion.
+    if matches(c_at, c_len, "arm,gic-v3-its") {
+        if let Some((at, _)) = node.reg {
+            let base = seen_by_cpu(above, cells_at(at, parent.address_cells));
+            match base {
+                Some(base) if seen.n_its < MAX_ITS => {
+                    seen.its[seen.n_its] = (node.phandle, base);
+                    seen.n_its += 1;
+                }
+                Some(_) => acpi::note_dropped(acpi::Kind::Its),
+                None => {}
+            }
+        }
+        return;
     }
 
     // Por donde un aparato interrumpe escribiendo en memoria.
@@ -580,6 +656,8 @@ unsafe fn interpret(
             let Some(base) = seen_by_cpu(above, cells_at(at, parent.address_cells)) else {
                 return;
             };
+            seen.iommu_map = node.iommu_map;
+            seen.msi_map = node.msi_map;
             let size = cells_at(at + (parent.address_cells as u64) * 4, parent.size_cells);
             // Cada bus ocupa 1 MiB de espacio de configuracion. La cuenta va en
             // 64 bits hasta el final: 256 buses no entran en el byte donde se
@@ -601,7 +679,7 @@ unsafe fn interpret(
         if let Some((at, _)) = node.reg {
             if let Some(base) = seen_by_cpu(above, cells_at(at, parent.address_cells)) {
                 if seen.n_smmus < seen.smmus.len() {
-                    seen.smmus[seen.n_smmus] = base;
+                    seen.smmus[seen.n_smmus] = (node.phandle, base);
                     seen.n_smmus += 1;
                 } else {
                     crate::acpi::note_dropped(crate::acpi::Kind::Iommu);

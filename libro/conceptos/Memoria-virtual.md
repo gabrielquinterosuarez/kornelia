@@ -90,7 +90,7 @@ Cuando no alcanza y no hay a dónde sacar, corre `oom_kill_process` (`mm/oom_kil
 De las tres propiedades de arriba, Kornelia usa una:
 
 - **Reubicación: no.** No hace falta. El agente pide un rango con `mem.claim` y le dicen cuál le tocó; después pone su código ahí. No hay nada compilado para una dirección fija que haya que acomodar.
-- **Aislamiento: sí, pero uno solo.** No entre programas —hay un solo agente (D13)— sino entre el **kernel** y el código del agente: un bloque marcado como alcanzable sin privilegio (`kernel-x86_64/src/paging.rs:334#const USER: u64 = 1 << 2;`, `kernel-aarch64/src/paging.rs:398#const AP_USER: u64 = 0b01 << 6;`) es lo que hace posible `exec supervised` (D27). Y eso **no es una política del kernel**: el agente declara con qué privilegio quiere correr y el hardware hace cumplir lo declarado (P6).
+- **Aislamiento: sí, pero uno solo.** No entre programas —hay un solo agente (D13)— sino entre el **kernel** y el código del agente: un bloque marcado como alcanzable sin privilegio (`kernel-x86_64/src/paging.rs:334#const USER: u64 = 1 << 2;`, `kernel-aarch64/src/paging.rs:410#const AP_USER: u64 = 0b01 << 6;`) es lo que hace posible `exec supervised` (D27). Y eso **no es una política del kernel**: el agente declara con qué privilegio quiere correr y el hardware hace cumplir lo declarado (P6).
 - **Sobrecompromiso: no, y a propósito.** Un `mem.claim` devuelve memoria que existe. No hay entrada sin presente que se llene después, porque no hay de dónde llenarla.
 
 ### Por qué no hay swap, y por qué no lo va a haber

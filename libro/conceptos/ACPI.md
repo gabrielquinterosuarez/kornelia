@@ -91,22 +91,22 @@ Linux también acepta arrancar con `acpi=off`, que es lo que fuerza el otro cami
 | | |
 |---|---|
 | **Decisiones** | D24 (ACPI es formato de la máquina, no del arranque ni de la arquitectura), D8 (el IOMMU sale de DMAR/IORT) |
-| **Dónde vive** | `kernel-core/src/acpi.rs:444#match &signature`, `kernel-core/src/tables.rs:55#pub unsafe fn read_acpi` |
+| **Dónde vive** | `kernel-core/src/acpi.rs:553#match &signature`, `kernel-core/src/tables.rs:55#pub unsafe fn read_acpi` |
 | **Se ve con** | `describe {what:["tables"]}` |
 
 El código de ACPI vive en `kernel-core/` y no en los crates de arquitectura, a propósito: **quién encuentra el RSDP depende de cómo se arrancó, pero recorrer las tablas es idéntico en x86_64 y en aarch64.** Lo que cambia es lo que hay adentro —un x86 describe APICs y un ARM describe GICs— y las dos cosas se normalizan al mismo vocabulario (D24).
 
-El recorrido entero es un `match` sobre cuatro letras (`kernel-core/src/acpi.rs:444#match &signature`), y cada tabla tiene su lector chico: `read_madt`, `kernel-core/src/acpi.rs:693#unsafe fn read_spcr`, `kernel-core/src/acpi.rs:841#unsafe fn read_mcfg`, `kernel-core/src/acpi.rs:733#unsafe fn read_dmar`. El checksum se verifica **siempre**, antes de mirar nada.
+El recorrido entero es un `match` sobre cuatro letras (`kernel-core/src/acpi.rs:553#match &signature`), y cada tabla tiene su lector chico: `read_madt`, `kernel-core/src/acpi.rs:851#unsafe fn read_spcr`, `kernel-core/src/acpi.rs:1095#unsafe fn read_mcfg`, `kernel-core/src/acpi.rs:891#unsafe fn read_dmar`. El checksum se verifica **siempre**, antes de mirar nada.
 
 Tres cosas que salen directo de P4:
 
 1. **El cable se muda.** El kernel arranca con la dirección del [[UART]] horneada, porque hay que poder hablar antes de leer nada. Apenas la SPCR dice dónde está la consola de verdad, se muda ahí. Es P4 aplicado a lo más básico que tiene el kernel.
-2. **Se publican las firmas de todas las tablas, se lean o no** (`kernel-core/src/protocol.rs:1029#acpi_signatures`). Que exista en la máquina algo que este kernel todavía no sabe leer **es más útil que callarlo**: el agente ve la lista y decide.
+2. **Se publican las firmas de todas las tablas, se lean o no** (`kernel-core/src/protocol.rs:1040#acpi_signatures`). Que exista en la máquina algo que este kernel todavía no sabe leer **es más útil que callarlo**: el agente ve la lista y decide.
 3. **Lo que no se interpreta se dice.** SMBIOS se informa con su dirección y nada más: inventarle campos sería peor que admitir que no se leyó.
 
 **Qué se quitó, y es enorme: no hay intérprete de AML.** El DSDT no se ejecuta ni se lee. Sin ACPICA no hay gestión de energía, no hay enumeración de aparatos que no estén en el bus PCIe, y no hay forma de averiguar qué cable INTx le toca a un aparato — que es justamente el camino viejo de interrupciones que este kernel **no** implementa. La salida no es una carencia disfrazada: es [[MSI]], donde el aparato escribe un dato en vez de tener cable. Y lo poco de energía que hace falta —arrancar un núcleo en ARM— sale de un campo de datos de la FADT (PSCI), no de un método.
 
-Del mismo espíritu: el contador de frecuencia fija que informa ACPI se usa **para calibrar el otro reloj**, no como reloj (`kernel-core/src/acpi.rs:266#pub const TIMER_HZ`). Y si nadie dice a qué ritmo sube el rápido, el kernel dice que no lo sabe en vez de calcular un tiempo falso.
+Del mismo espíritu: el contador de frecuencia fija que informa ACPI se usa **para calibrar el otro reloj**, no como reloj (`kernel-core/src/acpi.rs:365#pub const TIMER_HZ`). Y si nadie dice a qué ritmo sube el rápido, el kernel dice que no lo sabe en vez de calcular un tiempo falso.
 
 ## Cómo se ve roto
 

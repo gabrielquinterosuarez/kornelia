@@ -61,7 +61,7 @@ Es una consecuencia bonita de [[02-Registros-y-RAM-no-son-lo-mismo|que un regist
 
 El retiro en orden hace que **tu propio programa** no note nada. Cuatro lugares donde sí se nota:
 
-1. **Medir tiempo.** Leer el contador es una instrucción y se puede adelantar respecto de lo que querías cronometrar. Por eso hay una barrera antes: `kernel-x86_64/src/main.rs:525#"lfence",`.
+1. **Medir tiempo.** Leer el contador es una instrucción y se puede adelantar respecto de lo que querías cronometrar. Por eso hay una barrera antes: `kernel-x86_64/src/main.rs:533#"lfence",`.
 2. **Otro núcleo mirando.** El orden se garantiza para vos, no para los demás. Ver [[42-Ordenamiento-de-memoria]].
 3. **Un [[Aparato|aparato]] mirando.** Escribirle "arrancá" antes de que llegue el dato es un bug real; de ahí `volatile` y las barreras en [[MMIO]].
 4. **La especulación deja rastro.** Frente a un `if`, el procesador **predice** y sigue. Si erró, descarta el resultado — pero lo que trajo a la [[Cache|caché]] queda, y esa huella se puede medir. Toda la familia Spectre sale de ahí.

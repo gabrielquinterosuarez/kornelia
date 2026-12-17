@@ -82,7 +82,7 @@ La MMU está prendida y las tablas son propias, pero la traducción es **identit
 Tres cosas concretas:
 
 1. **La raíz se relee del registro.** Cargarla y no comprobarla sería suponer: `kernel-x86_64/src/paging.rs:204#let read_back` . Un `install` que no hiciera nada se vería igual que uno que anduvo, y el síntoma llegaría mucho después.
-2. **El identity map se puede extender en caliente.** Si el agente reclama un rango que cae más arriba de lo que las tablas cubren, el kernel lo mapea y reintenta (`kernel-core/src/platform.rs:147#unsafe fn map_device`). No es comodidad: en aarch64 los [[BAR|BARs]] de [[PCIe]] caen en 512 GiB y el mapa del [[Firmware|firmware]] llega a 257, así que sin esto el kernel era la razón por la que no se podía usar un aparato — justo lo que prohíbe P1.
+2. **El identity map se puede extender en caliente.** Si el agente reclama un rango que cae más arriba de lo que las tablas cubren, el kernel lo mapea y reintenta (`kernel-core/src/platform.rs:158#unsafe fn map_device`). No es comodidad: en aarch64 los [[BAR|BARs]] de [[PCIe]] caen en 512 GiB y el mapa del [[Firmware|firmware]] llega a 257, así que sin esto el kernel era la razón por la que no se podía usar un aparato — justo lo que prohíbe P1.
 3. **Un page fault no mata la máquina.** Vuelve como dato, con la causa y la dirección: `kernel-core/src/fault.rs:32#PageFault` (P5).
 
 **Qué NO hace la MMU acá, y es lo que más se nota:** no hay una tabla por proceso, porque no hay procesos (D13); no hay reubicación, porque el agente pone su código donde reclamó; y no hay demand paging, porque no hay disco de dónde traer. El mecanismo está entero y lo que se le pide es una fracción. Ver [[Espacio-de-direcciones]] y [[23-Asignadores-y-por-que-aca-no-hay]].

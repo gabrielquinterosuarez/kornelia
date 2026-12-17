@@ -51,7 +51,7 @@ pub struct Frame {
     pub vector: u64,
     error: u64,
     // Y lo que apila el CPU solo.
-    rip: u64,
+    pub rip: u64,
     cs: u64,
     rflags: u64,
     rsp: u64,

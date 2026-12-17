@@ -109,7 +109,8 @@ guarded_restore:
     ret
 
 .globl guarded_call
-// x0 = a donde saltar. Devuelve 0 si volvio, 1 si fallo.
+// x0 = a donde saltar, x1 != 0 si va con los timbres abiertos. Devuelve 0 si
+// volvio, 1 si fallo o lo cortaron.
 //
 // El mismo punto de recuperacion, pero alrededor de una llamada: es para los
 // handlers del agente. Como ese codigo puede fallar en cualquier lado, aca si hay
@@ -135,7 +136,11 @@ guarded_call:
     mov  x10, #1
     str  x10, [x9, #0]
 
-    blr  x0
+    // Recien con el punto de recuperacion armado: un corte que entre antes
+    // encontraria el de quien esto interrumpio.
+    cbz  x1,  1f
+    msr  daifclr, #3
+1:  blr  x0
     mov  x0,  #0
     b    guarded_call_restore
 
@@ -148,7 +153,7 @@ guarded_call_recovery:
 guarded_call_restore:
     // El handler pudo haber abierto los timbres; lo que sigue los necesita
     // cerrados.
-    msr  daifset, #2
+    msr  daifset, #3
     mrs  x9,  tpidr_el1
     ldp  x11, x12, [sp, #96]
     ldr  x13, [sp, #112]
@@ -166,17 +171,20 @@ guarded_call_restore:
 
 extern "C" {
     fn guarded_access(addr: u64, width: u64, value: *mut u64, write: u64) -> u64;
-    fn guarded_call(entry: u64) -> u64;
+    fn guarded_call(entry: u64, open: u64) -> u64;
 }
 
 /// Llama a un handler del agente. `false` si su codigo fallo; el detalle queda
 /// donde queda cualquier fault.
 ///
+/// Con `open`, mientras corre entran las interrupciones **mas prioritarias** que la
+/// que se esta atendiendo: es lo que deja llegar al reloj que la corta.
+///
 /// # Safety
 ///
 /// `entry` tiene que estar mapeada y ser ejecutable con privilegio.
-pub unsafe fn call(entry: u64) -> bool {
-    guarded_call(entry) == 0
+pub unsafe fn call(entry: u64, open: bool) -> bool {
+    guarded_call(entry, open as u64) == 0
 }
 
 /// Lee `width` bytes. `None` si la maquina rechazo el acceso.

@@ -93,7 +93,7 @@ cat /proc/sys/kernel/watchdog_thresh
 |---|---|
 | **Decisiones** | D7 (faults estructurados), D11 (el kernel no deshace, pero cuenta) |
 | **Principios** | **P5 — los faults son datos, no muerte**; P4 |
-| **Dónde vive** | `kernel-core/src/fault.rs:123#pub fn report`, `kernel-x86_64/src/main.rs:372#Se cuenta y se para. Un panic del kernel es un bug` |
+| **Dónde vive** | `kernel-core/src/fault.rs:126#pub fn report`, `kernel-x86_64/src/main.rs:380#Se cuenta y se para. Un panic del kernel es un bug` |
 
 **El fault del agente no produce nada parecido a un oops: vuelve como respuesta por el cable**, con causa, `pc`, dirección tocada y los registros nombrados como los nombra esta máquina. Es la misma información que Linux imprime en un oops, pero **estructurada y dirigida a quien puede hacer algo con ella** — que es el punto de P3: el agente escribió ese código y va a escribir el siguiente. Ver [[Fault]].
 
@@ -109,7 +109,7 @@ La comparación fila por fila:
 > [!warning] Kornelia también tiene un `panic`, y hoy es un agujero honesto
 > El `panic_handler` de Rust en este kernel **se detiene en silencio**: `cli; hlt` en un bucle. El comentario del código dice por qué —"todavía no hay canal para reportarlos"— pero el resultado es que un panic del kernel se ve exactamente igual que una máquina muerta. P5 dice "los faults son datos", y esto **no** es un fault del agente: es el kernel rompiéndose.
 
-Lo que sí está resuelto es el reporte por texto cuando algo falla y no hay otra forma de mirar: `fault::report` escribe la causa y los registros por el cable (`kernel-core/src/fault.rs:131#FAULT: {} (raw {}, detail`), **con un candado** para que dos núcleos que fallan a la vez no entrelacen el texto (`kernel-core/src/fault.rs:120#static PRINTING`). Es un candado de girar y está bien que lo sea: quien lo espera ya se estaba deteniendo, y si un núcleo se colgó adentro del reporte de un fault, que el otro no escriba encima es lo que más ayuda a entender qué pasó.
+Lo que sí está resuelto es el reporte por texto cuando algo falla y no hay otra forma de mirar: `fault::report` escribe la causa y los registros por el cable (`kernel-core/src/fault.rs:134#FAULT: {} (raw {}, detail`), **con un candado** para que dos núcleos que fallan a la vez no entrelacen el texto (`kernel-core/src/fault.rs:123#static PRINTING`). Es un candado de girar y está bien que lo sea: quien lo espera ya se estaba deteniendo, y si un núcleo se colgó adentro del reporte de un fault, que el otro no escriba encima es lo que más ayuda a entender qué pasó.
 
 Y una diferencia de fondo con `oops`, que es D11: **el kernel no deshace nada.** Linux, al matar una tarea, libera lo que puede. Acá no hay nada que liberar porque no hay nadie a quien matar — hay un agente, y lo que quedó a medio hacer es suyo. El rollback verdadero es imposible, no caro.
 

@@ -25,6 +25,10 @@
 use kernel_core::acpi::Psci;
 use kernel_core::cores;
 
+/// Que bits del registro de identidad son el numero del nucleo. Son cuatro partes
+/// de ocho, y **la de arriba no esta pegada a las demas**: en el medio hay banderas.
+const AFFINITY: u64 = 0xFF_00FF_FFFF;
+
 /// 16 KiB de pila para cada nucleo. Alcanza de sobra: van a correr codigo del
 /// agente, que trae la suya.
 const STACK_SIZE: usize = 16 * 1024;
@@ -79,6 +83,17 @@ ap_entry:
     mov  x1, #0x33ff
     msr  cptr_el2, x1
     msr  hstr_el2, xzr
+    // Y que EL1 llegue a los registros del GICv3, si el procesador los trae.
+    mrs  x1, id_aa64pfr0_el1
+    ubfx x1, x1, #24, #4
+    cbz  x1, 1f
+    mrs  x1, S3_4_C12_C9_5            // ICC_SRE_EL2
+    orr  x1, x1, #1
+    orr  x1, x1, #8
+    msr  S3_4_C12_C9_5, x1
+    isb
+    msr  S3_4_C12_C11_0, xzr          // ICH_HCR_EL2
+1:
     mrs  x1, midr_el1
     msr  vpidr_el2, x1
     mrs  x1, mpidr_el1
@@ -195,7 +210,7 @@ extern "C" fn ap_main(slot: u64) -> ! {
         }
     }
 
-    cores::arrived(slot as usize, mpidr & 0x00FF_FFFF);
+    cores::arrived(slot as usize, mpidr & AFFINITY);
 
     // Y a esperar trabajo de verdad: duerme hasta que el nucleo del protocolo
     // le deje algo en el buzon y lo despierte.
@@ -228,7 +243,7 @@ pub unsafe fn prepare() {
         (core::ptr::addr_of!(AP_SCTLR) as u64, 8),
         (core::ptr::addr_of!(AP_CNTKCTL) as u64, 8),
         (core::ptr::addr_of!(AP_STACKS) as u64, 8),
-        (ap_entry as *const () as u64, 512),
+        (ap_entry as *const () as u64, 1024),
     ] {
         crate::smmu::publish(start, bytes);
     }
@@ -238,7 +253,7 @@ pub unsafe fn prepare() {
 pub fn this_core() -> u64 {
     let mpidr: u64;
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
-    mpidr & 0x00FF_FFFF
+    mpidr & AFFINITY
 }
 
 /// Le pide al firmware que prenda un nucleo.

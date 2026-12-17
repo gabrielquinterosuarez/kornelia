@@ -57,7 +57,12 @@ pub struct Handler {
     /// Sirve para que el agente pueda probar su propio handler sin depender de
     /// que el aparato se digne a hablar. Se publica con la misma forma que el
     /// timbre del buzon: una lista de escrituras, sin nombrar el controlador.
+    ///
+    /// Vacio donde no se puede: hay controladores que miran **quien** escribio, y
+    /// ahi solo la hace sonar el aparato.
     pub trigger: crate::channel::Doorbell,
+    /// Con MSI, lo que hay que ponerle al aparato: donde escribe, y que.
+    pub message: Option<(u64, u32)>,
     /// Si su codigo fallo: por que, y donde. Desde ese momento no se lo llama
     /// mas y su interrupcion queda callada, hasta que se suelte su memoria.
     ///
@@ -65,6 +70,13 @@ pub struct Handler {
     /// que uno del kernel y detenia la maquina. Ahora es un dato, como el de
     /// cualquier otro codigo del agente (P5).
     pub fault: Option<(Cause, u64)>,
+    /// Cuanto puede tardar, en pasos del contador, si el agente lo declaro.
+    ///
+    /// Un handler corre en el nucleo que atiende el protocolo, con privilegio y con
+    /// los timbres cerrados: uno que no vuelve deja la maquina muda. Cuanto es
+    /// demasiado lo dice el agente, igual que en `exec` (D27); si no dice nada, el
+    /// kernel no opina.
+    pub limit: Option<u64>,
 }
 
 /// Por que no se pudo instalar.
@@ -82,6 +94,11 @@ pub enum Error {
     IsKernels,
     /// Esta arquitectura no tiene un camino mas crudo que el que ya usa.
     NoRawPath,
+    /// En esta maquina la interrupcion de un aparato es de **ese** aparato, y no se
+    /// dijo cual.
+    NeedsDevice,
+    /// Quien las convierte no se pudo programar.
+    Refused(&'static str),
 }
 
 impl Error {
@@ -92,6 +109,8 @@ impl Error {
             Error::NoSuchInterrupt => "no-such-interrupt",
             Error::IsKernels => "is-kernel-interrupt",
             Error::NoRawPath => "no-raw-path-on-this-machine",
+            Error::NeedsDevice => "msi-needs-device-on-this-machine",
+            Error::Refused(reason) => reason,
         }
     }
 }
@@ -115,9 +134,22 @@ pub fn reserve(interrupt: u32, entry: u64, raw: bool) -> Result<usize, Error> {
         raw,
         count: 0,
         trigger: crate::channel::Doorbell::blank(),
+        message: None,
         fault: None,
+        limit: None,
     });
     Ok(slot)
+}
+
+/// Anota cuanto puede tardar. Antes de instalarla: puede sonar enseguida.
+pub fn set_limit(slot: usize, limit: Option<u64>) {
+    if slot < MAX {
+        unsafe {
+            if let Some(h) = &mut (*core::ptr::addr_of_mut!(TABLE))[slot] {
+                h.limit = limit;
+            }
+        }
+    }
 }
 
 /// Anota que el codigo de esa ranura fallo.
@@ -161,6 +193,17 @@ pub fn set_interrupt(slot: usize, interrupt: u32) {
     unsafe {
         if let Some(h) = &mut (*core::ptr::addr_of_mut!(TABLE))[slot] {
             h.interrupt = interrupt;
+        }
+    }
+}
+
+/// Anota lo que hay que ponerle al aparato.
+pub fn set_message(slot: usize, message: (u64, u32)) {
+    if slot < MAX {
+        unsafe {
+            if let Some(h) = &mut (*core::ptr::addr_of_mut!(TABLE))[slot] {
+                h.message = Some(message);
+            }
         }
     }
 }

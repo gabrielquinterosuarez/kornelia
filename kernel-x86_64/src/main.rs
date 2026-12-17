@@ -225,8 +225,10 @@ impl Platform for X86_64 {
         hw: &kernel_core::acpi::Hardware,
         slot: usize,
         raw: bool,
-    ) -> Result<(u32, kernel_core::channel::Doorbell), kernel_core::handlers::Error> {
-        let _ = hw;
+        device: Option<u32>,
+    ) -> Result<kernel_core::platform::Message, kernel_core::handlers::Error> {
+        // El aparato no hace falta: aca la escritura vale la haga quien la haga.
+        let _ = (hw, device);
         irq::install_msi(slot, raw)
     }
 
@@ -239,7 +241,13 @@ impl Platform for X86_64 {
     }
 
     /// El NMI: `cli` no lo puede tapar.
-    const CAN_STOP_CORES: bool = true;
+    fn can_stop_cores(&self) -> bool {
+        true
+    }
+
+    fn controller_access(&self) -> kernel_core::channel::How {
+        irq::access()
+    }
 
     const EXEC_INITIAL: &'static [&'static str] = exec::INITIAL;
 

@@ -510,9 +510,13 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
             match hw.interrupts {
                 None => w.null(),
                 Some(i) => {
-                    w.map(7);
+                    w.map(8);
                     w.text("kind");
                     w.text(i.kind);
+                    // Si al controlador de cada nucleo se le habla escribiendo en
+                    // memoria o en registros del procesador.
+                    w.text("access");
+                    w.text(p.controller_access().code());
                     w.text("address");
                     w.uint(i.address);
                     w.text("version");
@@ -539,9 +543,20 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
                     // aparato en el medio, asi que va en nulo.
                     w.text("msi");
                     match hw.msi {
+                        // En un GICv3 son otros aparatos, y miran quien escribio: hay
+                        // que decir para cual es cada interrupcion.
+                        None if !hw.its.is_empty() => {
+                            w.map(2);
+                            w.text("base");
+                            w.uint(hw.its[0].base);
+                            w.text("needs_device");
+                            w.bool(true);
+                        }
                         None => w.null(),
                         Some(m) => {
-                            w.map(3);
+                            w.map(4);
+                            w.text("needs_device");
+                            w.bool(false);
                             w.text("base");
                             w.uint(m.base);
                             w.text("spi_base");
@@ -582,7 +597,10 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
             w.text("handlers");
             w.array(handlers::count());
             for h in handlers::all() {
-                w.map(6);
+                w.map(8);
+                // Lo que se le puso al aparato, si interrumpe escribiendo.
+                w.text("message");
+                write_message(&mut w, h.message);
                 // Si su codigo fallo, y desde entonces no se lo llama mas.
                 w.text("fault");
                 match h.fault {
@@ -607,14 +625,7 @@ fn describe<P: Platform>(p: &mut P, id: u64, r: &mut Reader<'_>, m: &Machine, hw
                 w.uint(h.count);
                 // Como hacerla sonar a proposito, para que el agente pueda
                 // probar su handler sin esperar al aparato.
-                w.text("trigger");
-                w.array(h.trigger.count);
-                for (addr, value, width) in &h.trigger.writes[..h.trigger.count] {
-                    w.array(3);
-                    w.uint(*addr);
-                    w.uint(*value);
-                    w.uint(*width as u64);
-                }
+                write_writes(&mut w, "trigger", &h.trigger);
             }
         }
         if q.channel {
@@ -924,7 +935,7 @@ fn write_exec<P: Platform>(p: &mut P, w: &mut Writer<'_>) {
     // que no enmascararon, correr `raw` con las interrupciones tapadas es
     // apostar un nucleo a que el codigo termine (D29).
     w.text("cancel");
-    w.text(if P::CAN_STOP_CORES { "even-if-masked" } else { "only-if-unmasked" });
+    w.text(if p.can_stop_cores() { "even-if-masked" } else { "only-if-unmasked" });
 
     // Y si se puede declarar un plazo. Depende de que la maquina diga a que
     // ritmo sube su contador: sin eso, "cien milisegundos" no se puede traducir
@@ -1599,6 +1610,12 @@ pub fn give_back<P: Platform>(
     let Some(c) = claims::get(handle) else {
         return Err(claims::Error::NoSuchHandle.code());
     };
+
+    // Si hay un nucleo corriendo ahi adentro, no se suelta. El proximo dueno
+    // escribiria lo suyo debajo de un codigo en marcha, y ese nucleo lo ejecutaria.
+    if work::running_in(c.start, c.end()) {
+        return Err("a core is still running code in that memory");
+    }
 
     // Los handlers que viven ahi. Primero que nada: de todo lo que hay para
     // revocar, es lo unico que salta con privilegio a esta memoria.
@@ -2277,6 +2294,34 @@ fn write_cable(w: &mut Writer<'_>) {
     w.uint(crate::serial::capacity() as u64);
 }
 
+/// Las escrituras que tocan un timbre, y como se hacen. Son **dos** claves.
+fn write_writes(w: &mut Writer<'_>, name: &str, d: &channel::Doorbell) {
+    w.text("how");
+    w.text(d.how.code());
+    w.text(name);
+    w.array(d.count);
+    for (addr, value, width) in &d.writes[..d.count] {
+        w.array(3);
+        w.uint(*addr);
+        w.uint(*value);
+        w.uint(*width as u64);
+    }
+}
+
+/// Lo que hay que ponerle a un aparato para que interrumpa: donde y que.
+fn write_message(w: &mut Writer<'_>, message: Option<(u64, u32)>) {
+    match message {
+        None => w.null(),
+        Some((address, data)) => {
+            w.map(2);
+            w.text("address");
+            w.uint(address);
+            w.text("data");
+            w.uint(data as u64);
+        }
+    }
+}
+
 fn write_channel(w: &mut Writer<'_>) {
     w.map(7);
 
@@ -2306,17 +2351,10 @@ fn write_channel(w: &mut Writer<'_>) {
     match channel::doorbell() {
         None => w.null(),
         Some(d) => {
-            w.map(2);
+            w.map(3);
             w.text("id");
             w.uint(d.id as u64);
-            w.text("writes");
-            w.array(d.count);
-            for (addr, value, width) in &d.writes[..d.count] {
-                w.array(3);
-                w.uint(*addr);
-                w.uint(*value);
-                w.uint(*width as u64);
-            }
+            write_writes(w, "writes", &d);
         }
     }
 
@@ -2390,6 +2428,25 @@ fn irq_install<P: Platform>(
         return reply_error(p, id, "a handler needs memory not claimed for the agent");
     }
 
+    // Cuanto puede tardar, si el agente lo dice. A uno crudo no lo rodea nadie, asi
+    // que no hay quien se lo cumpla — y decir que si seria peor que no ofrecerlo.
+    let limit = match a.deadline_ms {
+        None => None,
+        Some(_) if raw => {
+            return reply_error(p, id, "deadline_ms needs irq.install: nothing surrounds a raw one");
+        }
+        Some(ms) => match p.clock().filter(|_| p.deadline_ready()) {
+            Some(c) => Some(c.ticks_for_ms(ms)),
+            None => return reply_error(p, id, "this machine cannot enforce a deadline"),
+        },
+    };
+    // Para que aparato es, donde eso importa.
+    let device = match a.device.map(u32::try_from) {
+        Some(Err(_)) => return reply_error(p, id, "no such device number"),
+        Some(Ok(n)) => Some(n),
+        None => None,
+    };
+
     // Con MSI todavia no se sabe el numero —lo devuelve la arquitectura— asi
     // que la ranura se toma con uno que no existe y se corrige apenas se sepa.
     // Con cero parecia que ya habia un handler en la interrupcion cero.
@@ -2401,10 +2458,14 @@ fn irq_install<P: Platform>(
         Err(e) => return reply_error(p, id, e.code()),
         Ok(s) => s,
     };
+    handlers::set_limit(slot, limit);
 
     // SAFETY: la entrada esta dentro de un reclamo y el identity map cubre todo.
     let installed = if by_write {
-        unsafe { p.install_msi(hw, slot, raw) }
+        unsafe { p.install_msi(hw, slot, raw, device) }.map(|m| {
+            handlers::set_message(slot, (m.address, m.data));
+            (m.interrupt, m.trigger)
+        })
     } else {
         unsafe { p.install_irq(hw, asked, slot, raw) }.map(|d| (asked, d))
     };
@@ -2426,26 +2487,20 @@ fn irq_install<P: Platform>(
             w.array(3);
             w.uint(id);
             w.bool(true);
-            w.map(4);
+            w.map(6);
             w.text("interrupt");
             w.uint(interrupt);
             w.text("entry");
             w.uint(entry);
             w.text("raw");
             w.bool(raw);
-            // Y la escritura que la dispara, aca mismo. Con MSI es lo que el
-            // agente necesita **para configurar su aparato**, asi que hacerlo ir
-            // a buscarla a `describe` seria un viaje de ida y vuelta por un dato
-            // que este pedido acaba de decidir.
-            w.text("trigger");
-            let t = handlers::at(slot).map(|h| h.trigger).unwrap_or_else(channel::Doorbell::blank);
-            w.array(t.count);
-            for (addr, value, width) in &t.writes[..t.count] {
-                w.array(3);
-                w.uint(*addr);
-                w.uint(*value);
-                w.uint(*width as u64);
-            }
+            // Y aca mismo, lo que el agente necesita **para configurar su aparato**
+            // y lo que la hace sonar a mano. Hacerlo ir a buscarlos a `describe`
+            // seria un viaje de ida y vuelta por un dato que este pedido acaba de
+            // decidir.
+            w.text("message");
+            write_message(&mut w, handlers::at(slot).and_then(|h| h.message));
+            write_writes(&mut w, "trigger", &trigger);
             finish_reply(p, id, w);
         }
     }

@@ -66,15 +66,15 @@ Y `dmesg` avisa cuando un handler se porta mal: `irq NN: nobody cared (try booti
 | **Decisiones** | D9 (el agente escribe el handler), D27 (los handlers **no** entran en la declaración de privilegio) |
 | **Principios** | P3, P4 |
 | **Los verbos** | `irq.install` (el kernel pone prólogo, epílogo y EOI), `irq.install_raw` (el agente pone todo) |
-| **Dónde vive** | `kernel-core/src/handlers.rs:45#pub struct Handler`, `kernel-x86_64/src/irq.rs:648#agent_comun:` |
+| **Dónde vive** | `kernel-core/src/handlers.rs:45#pub struct Handler`, `kernel-x86_64/src/irq.rs:751#agent_comun:` |
 
 No hay top half ni bottom half, porque no hay scheduler al que ceder (P2). Lo que hay es el patrón que D9 anticipa y el agente implementa: **el handler escribe en un buffer circular y el agente lo lee cuando vuelve.** La máquina junta eventos sola durante horas; el agente aparece después y lee la historia. Eso es posible porque los handles pertenecen a la máquina, no a la conexión (D14).
 
-El "prólogo, epílogo y EOI" que promete `irq.install` son literalmente eso: en x86_64, un stub por ranura que apila su número y salta a un tramo común que salva registros, llama, los restaura y hace `iretq` (`kernel-x86_64/src/irq.rs:648#agent_comun:`). La variante `raw` no restringe menos — `kernel-core/src/protocol.rs:2354#no restringe menos`— son veinte bytes que el agente escribiría igual. **No es un guardarraíl** lo que se saca.
+El "prólogo, epílogo y EOI" que promete `irq.install` son literalmente eso: en x86_64, un stub por ranura que apila su número y salta a un tramo común que salva registros, llama, los restaura y hace `iretq` (`kernel-x86_64/src/irq.rs:751#agent_comun:`). La variante `raw` no restringe menos — `kernel-core/src/protocol.rs:2392#no restringe menos`— son veinte bytes que el agente escribiría igual. **No es un guardarraíl** lo que se saca.
 
 Dos cosas del `Handler` que valen por sí solas:
 
-- **`count`** — cuántas veces se atendió: `kernel-core/src/handlers.rs:54#pub count: u64`, y se incrementa desde el camino de la interrupción (`kernel-core/src/handlers.rs:196#pub fn served`). El agente lo lee con `describe` para saber si su aparato está hablando **sin tener que instrumentar su propio código**. Un contador que nadie puede leer no existe.
+- **`count`** — cuántas veces se atendió: `kernel-core/src/handlers.rs:54#pub count: u64`, y se incrementa desde el camino de la interrupción (`kernel-core/src/handlers.rs:239#pub fn served`). El agente lo lee con `describe` para saber si su aparato está hablando **sin tener que instrumentar su propio código**. Un contador que nadie puede leer no existe.
 - **`trigger`** — las escrituras que hacen sonar esa interrupción **a propósito**. Sirve para probar el handler sin depender de que el aparato se digne a hablar, y es la técnica que resolvió el bug del pulso perdido: *separar las dos mitades*. Ver [[MSI]].
 
 > [!warning] D27 tiene un agujero declarado, y está declarado a propósito

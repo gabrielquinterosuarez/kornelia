@@ -459,6 +459,19 @@ pub fn reset() {
     }
 }
 
+/// Si algun nucleo esta corriendo codigo de ese rango.
+///
+/// Vale tambien para uno que se dio por perdido: perdido quiere decir que no
+/// contesta, no que haya parado.
+pub fn running_in(start: u64, end: u64) -> bool {
+    (0..cores::MAX).filter(|s| is_busy(*s)).any(|s| {
+        // SAFETY: el pedido de una ranura ocupada ya esta escrito y no cambia hasta
+        // que se desocupe.
+        let (at, bytes) = unsafe { (*core::ptr::addr_of!(JOBS))[s].region };
+        at < end && start < at.saturating_add(bytes)
+    })
+}
+
 /// Si esa ranura tiene un pedido **en curso**. Lo informa `describe`.
 ///
 /// Una respuesta que nadie recogio no cuenta: el nucleo ya termino y esta libre

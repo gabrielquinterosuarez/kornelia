@@ -70,7 +70,7 @@ Tres cosas de Linux que vale conocer:
 |---|---|
 | **Decisiones** | D27 (`supervised` necesita una puerta de vuelta), D3 (nada específico de arquitectura en el protocolo), D18 (el blob no necesita puerta) |
 | **Principios** | **P4 — la máquina se describe a sí misma**; P3 |
-| **Dónde vive** | `kernel-x86_64/src/exec.rs:57#pub const WINDOW_VECTOR: usize = 0x80`, `kernel-aarch64/src/exec.rs:45#pub const RETURN_BYTES`, `kernel-core/src/protocol.rs:879#w.bytes(P::EXEC_RETURN)` |
+| **Dónde vive** | `kernel-x86_64/src/exec.rs:57#pub const WINDOW_VECTOR: usize = 0x80`, `kernel-aarch64/src/exec.rs:45#pub const RETURN_BYTES`, `kernel-core/src/protocol.rs:890#w.bytes(P::EXEC_RETURN)` |
 
 Acá no hay tabla de syscalls, porque no hay servicios que pedir desde `exec`: los once verbos llegan por el cable, no por un trap. Lo que hay es **una sola puerta con un solo significado**: *terminé*.
 
@@ -84,7 +84,7 @@ Y acá está lo que hace a esta nota parte de este libro:
 > [!important] Los bytes se publican, no se hornean
 > `describe exec` devuelve el campo `return` con **los bytes exactos** que abren la ventanilla. No el nombre de la instrucción —`int` en x86_64, `svc` en aarch64— sino los bytes, para que el agente los pegue al final de lo que emite **sin saber sobre qué silicio corre** (D3, P4). El kernel también publica de dónde sale la pila (`claim-end`: el final del mismo reclamo) y por qué registros pasan los argumentos.
 
-Un detalle de x86_64 que es puro sistema: la compuerta es de **interrupción**, no de trap, así que se entra con las [[Interrupcion|interrupciones]] cerradas. Y el CPU cambia solo a la pila de anillo 0 que está en el TSS (`kernel-x86_64/src/gdt.rs:154#tss.rsp[0]`). Sin eso, la ventanilla de vuelta aterrizaría **sobre la pila del agente** — que es justo la que puede estar rota.
+Un detalle de x86_64 que es puro sistema: la compuerta es de **interrupción**, no de trap, así que se entra con las [[Interrupcion|interrupciones]] cerradas. Y el CPU cambia solo a la pila de anillo 0 que está en el TSS (`kernel-x86_64/src/gdt.rs:172#tss.rsp[0]`). Sin eso, la ventanilla de vuelta aterrizaría **sobre la pila del agente** — que es justo la que puede estar rota.
 
 Y un contraste que aclara todo el concepto: **el blob usa dos ventanillas distintas, y la diferencia entre ellas es qué pasa después.** El blob de D18 corre `supervised` desde que D29 cerró ese agujero —era el único código que corría con privilegio completo en el núcleo del protocolo—, así que cruza una frontera de verdad y necesita una puerta. Pero necesita dos:
 

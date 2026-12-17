@@ -646,12 +646,27 @@ def mov_reg_imm64(reg, v):
     return out or (0xD2800000 | reg).to_bytes(4, "little")
 
 
-def emit_writes(arch, writes, con_ret=True):
+def emit_writes(arch, writes, con_ret=True, how="memory"):
     """Codigo maquina que hace esas escrituras de 32 bits y vuelve.
+
+    `how` es como las pide el kernel. Con `msr`, la direccion es el numero de un
+    registro del procesador: es asi en las maquinas x86 con tantos nucleos que el
+    controlador de interrupciones ya no se maneja por memoria.
 
     Es lo que haria el driver de red del agente para tocar el timbre. Se genera
     a mano porque el kernel publica direcciones, no codigo.
     """
+    if how == "msr":
+        # Escribir un registro no ordena lo escrito antes en memoria: se ordena a
+        # mano, o el timbre suena con el buzon todavia vacio.
+        code = b"\x0f\xae\xf0\x0f\xae\xe8"                    # mfence; lfence
+        for reg, val, _ in writes:
+            code += b"\xb9" + reg.to_bytes(4, "little")         # mov ecx, reg
+            code += b"\xb8" + (val & 0xFFFFFFFF).to_bytes(4, "little")
+            code += b"\xba" + (val >> 32).to_bytes(4, "little") # mov edx, la otra mitad
+            code += b"\x0f\x30"                                 # wrmsr
+        return code + (b"\xc3" if con_ret else b"")
+
     if arch == "x86_64":
         code = b""
         for addr, val, width in writes:
@@ -1028,7 +1043,14 @@ def test_recover(proc, timeout, arch):
     else:
         print("  y describe lo ve corriendo, como tiene que ser")
 
+    # Y mientras corre, su memoria no se devuelve: el proximo dueno escribiria lo
+    # suyo debajo de un codigo en marcha, y ese nucleo lo ejecutaria.
+    ok, r = ask_verb(161, "release", {"handle": h})
+    if ok or "still running" not in r.get("error", ""):
+        failures.append(f"devolvio la memoria donde corre un nucleo: {r}")
+
     # Y ahora recuperarlo. `release` le pide que corte y espera.
+    number = core_id_of(ask_verb, core)
     ok, r = ask_verb(145, "release", {"handle": core})
     if not ok:
         # Que falle es un resultado legitimo: si el codigo hubiera enmascarado
@@ -1038,7 +1060,7 @@ def test_recover(proc, timeout, arch):
     else:
         print(f"  recuperado: {r}")
         # La prueba de verdad: el nucleo tiene que volver a servir.
-        ok, again = ask_verb(146, "core.claim", {"id": core_id_of(ask_verb, core)})
+        ok, again = ask_verb(146, "core.claim", {"id": number})
         if not ok:
             failures.append(f"no se pudo reclamar de nuevo: {again}")
         else:
@@ -1089,6 +1111,23 @@ def test_recover(proc, timeout, arch):
                 print(f"  y queda marcado como: {st}")
                 if st != "lost":
                     failures.append(f"un nucleo perdido no quedo marcado: {st}")
+                # Perdido no es parado: sigue corriendo, y su memoria con el.
+                ok, r = ask_verb(162, "release", {"handle": h})
+                if ok:
+                    failures.append("devolvio la memoria de un nucleo perdido")
+
+    # Aun con esa linea hay un techo, y es de la arquitectura: en aarch64 tambien
+    # tiene su mascara. Ahi el corte no llega, y el kernel lo tiene que decir.
+    core3 = None
+    if arch == "aarch64" and reach == "even-if-masked":
+        core3 = core_for_raw(ask_verb, 157)
+    if core3 is not None:
+        ask_verb(158, "mem.write", {"handle": h, "bytes": STONE_DEAF})
+        ask_verb(159, "exec", {"handle": h, "mode": "raw", "core": core3, "wait": False})
+        ok, r = ask_verb(160, "release", {"handle": core3})
+        print(f"  y al que se tapa todo no lo corta nadie: {r}")
+        if ok or r.get("error") != "core-did-not-stop":
+            failures.append(f"dijo que recupero un nucleo sordo del todo: {r}")
 
     ask_verb(149, "release", {"handle": h})
 
@@ -1108,7 +1147,7 @@ def core_id_of(ask_verb, handle):
         for c in d.get("cores") or []:
             if c["handle"] == handle:
                 return c["id"]
-    return 1
+    return None
 
 
 def test_msi(proc, timeout, arch):
@@ -1152,45 +1191,13 @@ def test_msi(proc, timeout, arch):
     ask_verb(171, "mem.write", {"handle": h, "off": 0, "bytes": handler})
     ask_verb(172, "mem.write", {"handle": h, "off": 2048, "bytes": b"\x00"})
 
-    # El kernel elige el numero: el agente no tiene como saber cual esta libre.
-    ok, r = ask_verb(173, "irq.install", {"handle": h, "msi": True})
-    if not ok:
-        print(f"  FALLA: esta maquina no ofrece interrupciones por escritura: {r}")
-        return 1
-    writes = r["trigger"]
-    print(f"  el kernel eligio la interrupcion {r['interrupt']}")
-    print(f"  y se dispara escribiendo: {[(hex(a), hex(v), w) for a, v, w in writes]}")
-    if not writes:
-        failures.append("no publico como dispararla")
-        return 1
-    msi_addr, msi_data, _ = writes[0]
-
-    # Antes del aparato: **hacerla sonar a mano**, con la misma escritura que el
-    # kernel acaba de publicar. Separa las dos mitades — si esto no anda, el
-    # problema es como quedo instalada la interrupcion; si anda y el aparato no
-    # la dispara, el problema es del aparato o de lo que hay entre los dos.
-    core0 = core_for_raw(ask_verb, 193)
-    if core0 is not None:
-        ring = emit_writes(arch, [(msi_addr, msi_data, 4)])
-        ok, rp = ask_verb(194, "mem.claim", {"bytes": 4096, "align": 4096})
-        ask_verb(195, "mem.write", {"handle": rp["handle"], "bytes": ring})
-        ask_verb(196, "exec", {"handle": rp["handle"], "mode": "raw", "core": core0})
-        for _ in range(10):
-            ask_verb(197, "describe", {})
-        ok, m = ask_verb(198, "mem.read", {"handle": h, "off": 2048, "len": 1})
-        by_hand = m["bytes"][0] if ok else 0
-        print(f"  sonandola a mano, la marca queda en: {by_hand:#x}")
-        if by_hand != 0x2A:
-            failures.append("la interrupcion no suena ni escribiendola a mano")
-        # Y se limpia, para que lo que venga despues no herede esta marca.
-        ask_verb(199, "mem.write", {"handle": h, "off": 2048, "bytes": b"\x00"})
-        ask_verb(200, "release", {"handle": rp["handle"]})
-
-    # Y ahora el aparato. Se lo busca en el bus, como haria el agente.
-    ok, d = ask_verb(174, "describe", {"what": ["pcie"]})
+    # Se busca el aparato **antes**: hay maquinas donde la interrupcion es de un
+    # aparato y hay que decir cual.
+    ok, d = ask_verb(174, "describe", {"what": ["pcie", "interrupts"]})
     if not ok or not d["pcie"]:
         print("  FALLA: la maquina no informa PCIe")
         return 1
+    needs_device = bool((d["interrupts"]["msi"] or {}).get("needs_device"))
     ok, cfg = ask_verb(175, "mem.claim", {"at": d["pcie"]["base"], "bytes": 1 << 20})
     if not ok:
         print(f"  no se pudo mirar el bus: {cfg}")
@@ -1205,8 +1212,50 @@ def test_msi(proc, timeout, arch):
     if slot is None:
         print("  FALLA: no hay un aparato con MSI en este bus")
         return 1
+    device = (slot >> 15) << 3
 
-    # Su registro de MSI. En el aparato `edu` la capacidad arranca en 0x40:
+    if needs_device:
+        ok, r = ask_verb(173, "irq.install", {"handle": h, "msi": True})
+        if ok or r["error"] != "msi-needs-device-on-this-machine":
+            failures.append(f"dice que hace falta el aparato y sin el contesto: {r}")
+
+    # El kernel elige el numero: el agente no tiene como saber cual esta libre.
+    ok, r = ask_verb(173, "irq.install", {"handle": h, "msi": True, "device": device})
+    if not ok:
+        print(f"  FALLA: esta maquina no ofrece interrupciones por escritura: {r}")
+        return 1
+    print(f"  el kernel eligio la interrupcion {r['interrupt']}")
+    if not r["message"]:
+        print("  FALLA: no publico que tiene que escribir el aparato")
+        return 1
+    msi_addr, msi_data = r["message"]["address"], r["message"]["data"]
+    print(f"  y el aparato la dispara escribiendo {msi_data:#x} en {msi_addr:#x}")
+    by_hand_writes = r["trigger"]
+    if not by_hand_writes:
+        print("  a mano no se puede: el controlador mira quien escribio")
+
+    # Antes del aparato: **hacerla sonar a mano**, con lo que el kernel acaba de
+    # publicar. Separa las dos mitades — si esto no anda, el
+    # problema es como quedo instalada la interrupcion; si anda y el aparato no
+    # la dispara, el problema es del aparato o de lo que hay entre los dos.
+    core0 = core_for_raw(ask_verb, 193) if by_hand_writes else None
+    if core0 is not None:
+        ring = emit_writes(arch, by_hand_writes, how=r["how"])
+        ok, rp = ask_verb(194, "mem.claim", {"bytes": 4096, "align": 4096})
+        ask_verb(195, "mem.write", {"handle": rp["handle"], "bytes": ring})
+        ask_verb(196, "exec", {"handle": rp["handle"], "mode": "raw", "core": core0})
+        for _ in range(10):
+            ask_verb(197, "describe", {})
+        ok, m = ask_verb(198, "mem.read", {"handle": h, "off": 2048, "len": 1})
+        by_hand = m["bytes"][0] if ok else 0
+        print(f"  sonandola a mano, la marca queda en: {by_hand:#x}")
+        if by_hand != 0x2A:
+            failures.append("la interrupcion no suena ni escribiendola a mano")
+        # Y se limpia, para que lo que venga despues no herede esta marca.
+        ask_verb(199, "mem.write", {"handle": h, "off": 2048, "bytes": b"\x00"})
+        ask_verb(200, "release", {"handle": rp["handle"]})
+
+    # Y ahora el aparato. Su registro de MSI. En el aparato `edu` la capacidad arranca en 0x40:
     # control en 0x42, direccion en 0x44, dato en 0x4c.
     ask_verb(177, "mem.write", {"handle": cfg["handle"], "off": slot + 0x44,
                                 "bytes": (msi_addr & 0xFFFFFFFF).to_bytes(4, "little")})
@@ -1225,7 +1274,7 @@ def test_msi(proc, timeout, arch):
     ok, r = ask_verb(182, "mem.read", {"handle": cfg["handle"], "off": slot + 0x10, "len": 4})
     bar = int.from_bytes(r["bytes"], "little") & ~0xF
     ok, buf = ask_verb(183, "mem.claim", {"bytes": 4096, "align": 4096})
-    ask_verb(184, "dma.allow", {"device": (slot >> 15) << 3, "handle": buf["handle"]})
+    ask_verb(184, "dma.allow", {"device": device, "handle": buf["handle"]})
     code = emit_writes(arch, [
         (bar + EDU_DMA_SRC, EDU_INTERNAL, 8),
         (bar + EDU_DMA_DST, buf["start"], 8),
@@ -1241,7 +1290,7 @@ def test_msi(proc, timeout, arch):
     ok, frame = ask_verb(191, "mem.claim", {"at": msi_addr & ~0xFFF, "bytes": 4096})
     if ok:
         ok2, _ = ask_verb(192, "dma.allow",
-                          {"device": (slot >> 15) << 3, "handle": frame["handle"]})
+                          {"device": device, "handle": frame["handle"]})
         print(f"  y se le declara al aparato la pagina por donde interrumpe: {ok2}")
 
     ok, prog = ask_verb(185, "mem.claim", {"bytes": 4096, "align": 4096})
@@ -1497,7 +1546,7 @@ def test_doorbell(proc, timeout, arch):
 
     # Codigo maquina que hace esas escrituras: exactamente lo que haria el
     # driver del agente.
-    code = emit_writes(arch, bell["writes"])
+    code = emit_writes(arch, bell["writes"], how=bell["how"])
     ok, c = ask_verb(41, "mem.claim", {"bytes": 4096, "align": 4096})
     if not ok:
         print(f"  no se pudo reclamar memoria: {c}")
@@ -1773,7 +1822,8 @@ def test_errors(proc, timeout, arch):
             failures.append(f"no se pudo instalar un handler crudo: {r}")
         else:
             ok, p = verb("mem.claim", bytes=4096, align=4096)
-            verb("mem.write", handle=p["handle"], bytes=emit_writes(arch, r["trigger"]))
+            verb("mem.write", handle=p["handle"],
+                 bytes=emit_writes(arch, r["trigger"], how=r["how"]))
             # Dos veces: si el handler crudo no avisara bien que termino, la
             # segunda no entraria nunca.
             for _ in range(2):
@@ -1882,9 +1932,10 @@ def test_hostile(proc, timeout, arch):
     # --- Los handlers
     core = core_for_raw(lambda _, v, a: verb(v, **a))
 
-    def ring(writes):
+    def ring(installed):
         ok, p = verb("mem.claim", bytes=4096, align=4096)
-        verb("mem.write", handle=p["handle"], bytes=emit_writes(arch, writes))
+        verb("mem.write", handle=p["handle"],
+             bytes=emit_writes(arch, installed["trigger"], how=installed["how"]))
         verb("exec", handle=p["handle"], mode="raw", core=core)
         for _ in range(5):
             verb("describe")
@@ -1896,24 +1947,80 @@ def test_hostile(proc, timeout, arch):
           not ok and "not claimed for the agent" in e["error"], e)
     verb("release", handle=r["handle"])
 
+    # Por cual: donde un MSI no se puede tocar a mano, por un cable que no usa nadie.
+    by_hand = not (verb("describe", what=["interrupts"])[1]["interrupts"]["msi"]
+                   or {}).get("needs_device")
+    which = {"msi": True} if by_hand else {"interrupt": TEST_INTERRUPT[arch]}
+
+    def installed_as(r):
+        return [h for h in verb("describe", what=["handlers"])[1]["handlers"]
+                if h["interrupt"] == r["interrupt"]]
+
     ok, c = verb("mem.claim", bytes=4096, align=4096)
     verb("mem.write", handle=c["handle"], bytes=PROGRAMS[arch]["falla"])
-    ok, r = verb("irq.install", handle=c["handle"], msi=True)
-    ring(r["trigger"])
-    found = [h for h in verb("describe", what=["handlers"])[1]["handlers"]
-             if h["interrupt"] == r["interrupt"]]
+    ok, r = verb("irq.install", handle=c["handle"], **which)
+    ring(r)
+    found = installed_as(r)
     check("un handler que falla es un dato",
           found and (found[0]["fault"] or {}).get("cause") == "page-fault", found)
 
     verb("release", handle=c["handle"])
-    left = [h for h in verb("describe", what=["handlers"])[1]["handlers"]
-            if h["interrupt"] == r["interrupt"]]
+    left = installed_as(r)
     check("devolver su memoria lo desinstala", not left, left)
     ok, again = verb("mem.claim", at=c["start"], bytes=4096)
     verb("mem.write", handle=again["handle"], bytes=b"\xff" * 4096)
-    ring(r["trigger"])
+    ring(r)
     check("y si el aparato insiste no salta a lo que haya ahi", verb("describe")[0])
     verb("release", handle=again["handle"])
+
+    # Un handler que no vuelve. Corre en el nucleo que atiende y con privilegio: sin
+    # un plazo, es la maquina muda. El plazo lo declara el agente.
+    reach = verb("describe", what=["exec"])[1]["exec"]["cancel"]
+    loops = [("que no vuelve", FOREVER[arch])]
+    # Donde el plazo entra por una linea que la mascara comun no tapa, tambien corta
+    # al que se tapo los oidos. En x86_64 esa linea es el NMI y el reloj no la usa.
+    if arch == "aarch64" and reach == "even-if-masked":
+        loops.append(("que ademas se tapo los oidos", DEAF_FOREVER[arch]))
+    for label, body in loops:
+        ok, c = verb("mem.claim", bytes=4096, align=4096)
+        verb("mem.write", handle=c["handle"], bytes=body)
+        ok, r = verb("irq.install", handle=c["handle"], deadline_ms=100, **which)
+        check(f"un handler {label}, con plazo, se instala", ok, r)
+        if not ok:
+            continue
+        ring(r)
+        found = installed_as(r)
+        fault = (found[0]["fault"] or {}) if found else {}
+        check("  y al vencer se lo corta, y dice donde estaba",
+              fault.get("cause") == "deadline"
+              and c["start"] <= fault.get("pc", 0) < c["start"] + 4096, found)
+        # Y lo que el interrumpio sigue, con **su** plazo intacto.
+        verb("release", handle=c["handle"])
+        ok, c = verb("mem.claim", bytes=4096, align=4096)
+        verb("mem.write", handle=c["handle"], bytes=body)
+        ok, r = verb("irq.install", handle=c["handle"], deadline_ms=300, **which)
+        ok, p = verb("mem.claim", bytes=4096, align=4096)
+        ok, w = verb("mem.claim", bytes=4096, user=True)
+        verb("mem.write", handle=w["handle"], bytes=FOREVER[arch])
+        # El timbre lo toca otro nucleo, que espera un poco para caer en el medio.
+        verb("mem.write", handle=p["handle"], bytes=WAIT_A_BIT[arch]
+             + emit_writes(arch, r["trigger"], how=r["how"]))
+        verb("exec", handle=p["handle"], mode="raw", core=core, wait=False)
+        start = time.time()
+        ok, e = verb("exec", handle=w["handle"], mode="supervised", deadline_ms=1500)
+        took = time.time() - start
+        found = installed_as(r)
+        check("  y el codigo que interrumpio conserva su plazo",
+              ok and e.get("cancelled") and 1.4 < took < 4
+              and (found[0]["fault"] or {}).get("cause") == "deadline",
+              f"{took:.2f} s, {e}, {found}")
+        for x in (p, w, c):
+            verb("release", handle=x["handle"])
+    ok, c = verb("mem.claim", bytes=4096, align=4096)
+    ok, e = verb("irq.install_raw", handle=c["handle"], interrupt=TEST_INTERRUPT[arch], deadline_ms=5)
+    check("a un handler crudo no se le promete un plazo",
+          not ok and "surrounds" in e["error"], e)
+    verb("release", handle=c["handle"])
 
     # Numeros que no existen. En x86_64 el 132 era, recortado, el del cable.
     ok, c = verb("mem.claim", bytes=4096, align=4096)
@@ -2183,15 +2290,31 @@ FOREVER = {
 DEAF_FOREVER = {
     # cli ; jmp -2
     "x86_64": bytes([0xFA, 0xEB, 0xFE]),
-    # msr daifset, #0xf ; b .
+    # msr daifset, #2 ; b .
     "aarch64": (0xD50342DF).to_bytes(4, "little") + (0x14000000).to_bytes(4, "little"),
 }
+# Y tapandose **todo**, que en aarch64 son dos mascaras y no una. Esto no lo corta
+# nadie, tenga la maquina lo que tenga.
+STONE_DEAF = (0xD5034FDF).to_bytes(4, "little") + (0x14000000).to_bytes(4, "little")
+
+# Un rato dando vueltas, para que lo que sigue caiga en el medio de otra cosa.
+WAIT_A_BIT = {
+    # mov ecx, N ; dec ecx ; jnz
+    "x86_64": b"\xb9\x00\x00\x00\x04\xff\xc9\x75\xfc",
+    # movz x9, N ; subs x9, x9, #1 ; b.ne
+    "aarch64": b"".join(i.to_bytes(4, "little")
+                        for i in (0xD2A08009, 0xF1000529, 0x54FFFFE1)),
+}
+
+# Un numero de interrupcion que la maquina tenga y que no use nadie.
+TEST_INTERRUPT = {"x86_64": 5, "aarch64": 34}
+
 WHICH_CORE = {
-    # mov eax, 1 ; cpuid ; shr ebx, 24 ; mov eax, ebx ; ret
-    # Hoja 1 de CPUID: los 8 bits de arriba de EBX son el APIC ID, que es el
-    # mismo numero con el que la MADT nombra a cada nucleo.
-    "x86_64": (bytes([0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2,
-                      0xC1, 0xEB, 0x18, 0x89, 0xD8, 0xC3]), "rax"),
+    # mov eax, 11 ; xor ecx, ecx ; cpuid ; mov eax, edx ; ret
+    # Hoja 11 de CPUID: EDX es el APIC ID entero, que es el mismo numero con el que
+    # la MADT nombra a cada nucleo. El de la hoja 1 son solo sus ocho bits de abajo.
+    "x86_64": (bytes([0xB8, 0x0B, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2,
+                      0x89, 0xD0, 0xC3]), "rax"),
     # mrs x0, mpidr_el1 ; ret
     "aarch64": (bytes([0xA0, 0x00, 0x38, 0xD5, 0xC0, 0x03, 0x5F, 0xD6]), "x0"),
 }
@@ -4283,7 +4406,7 @@ def transport_program(arch, where, bell):
     # viejo, se vuelve a dormir con un pedido esperando.
     a.barrier()
     # Y avisarle, que es lo unico que lo despierta.
-    a.raw(emit_writes(arch, bell["writes"], con_ret=False))
+    a.raw(emit_writes(arch, bell["writes"], con_ret=False, how=bell["how"]))
 
     a.label("drop")
     # Devolver la ranura: primero limpiarla, despues avisar que esta libre.
@@ -5179,7 +5302,7 @@ def test_handler_during_exec(proc, timeout, arch):
     # El codigo del agente: disparar y esperar la bandera. Sin el `ret` del
     # disparo, porque despues viene la espera — y el largo del `ret` no es el
     # mismo en las dos arquitecturas, asi que se pide sin el en vez de recortarlo.
-    disparo = emit_writes(arch, hh["trigger"], con_ret=False)
+    disparo = emit_writes(arch, hh["trigger"], con_ret=False, how=hh["how"])
     if arch == "x86_64":
         wait = b"\x48\xb8" + flag.to_bytes(8, "little")   # mov rax, flag
         wait += b"\x80\x38\x00"                          # cmp byte [rax], 0
@@ -5305,7 +5428,7 @@ def test_handler(proc, timeout, arch):
         failures.append("el kernel no publica como hacerla sonar")
         return 1
 
-    code = emit_writes(arch, hh["trigger"])
+    code = emit_writes(arch, hh["trigger"], how=hh["how"])
     ok, c2 = ask_verb(57, "mem.claim", {"bytes": 4096, "align": 4096})
     h2 = c2["handle"]
     ask_verb(58, "mem.write", {"handle": h2, "bytes": code})

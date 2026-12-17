@@ -91,7 +91,13 @@ impl Platform for Fake {
         false
     }
 
-    const CAN_STOP_CORES: bool = false;
+    fn can_stop_cores(&self) -> bool {
+        false
+    }
+
+    fn controller_access(&self) -> crate::channel::How {
+        crate::channel::How::Memory
+    }
 
     unsafe fn set_deadline(&mut self, _at: Option<u64>) {}
 
@@ -100,7 +106,8 @@ impl Platform for Fake {
         _hw: &acpi::Hardware,
         _slot: usize,
         _raw: bool,
-    ) -> Result<(u32, crate::channel::Doorbell), crate::handlers::Error> {
+        _device: Option<u32>,
+    ) -> Result<crate::platform::Message, crate::handlers::Error> {
         Err(crate::handlers::Error::NoSuchInterrupt)
     }
 
@@ -1353,6 +1360,9 @@ fn work_sent_without_waiting_is_reported_as_running() {
         ));
         // Y el nucleo cuenta como ocupado: se le mando algo que no contesto.
         assert!(crate::work::is_busy(slot));
+        // Y su memoria, como en uso: devolverla seria cambiarle el codigo abajo.
+        assert!(crate::work::running_in(0x1800, 0x1900));
+        assert!(!crate::work::running_in(0x2000, 0x3000));
     })
 }
 
@@ -2226,13 +2236,13 @@ fn a_console_that_cannot_be_used_is_not_offered_as_one() {
 #[test]
 fn what_does_not_fit_is_counted() {
     let mut body = vec![0u8; 8];
-    for _ in 0..300 {
+    for _ in 0..1100 {
         body.extend(entry(0, &[0, 0, 1, 0, 0, 0]));
     }
     let (xsdt, _fixed) = machine_with_acpi(&[acpi_table(b"APIC", &body)]);
     let hw = read_hw(&xsdt);
-    assert_eq!(hw.cpus.len(), 256);
-    assert_eq!(acpi::dropped()[0], 44);
+    assert_eq!(hw.cpus.len(), 1024);
+    assert_eq!(acpi::dropped()[0], 76);
     drop(hw);
 }
 
@@ -2284,4 +2294,115 @@ fn the_console_is_the_one_the_tree_names() {
     // Si nombra una apagada o una que no esta, la primera que sirva.
     let blob = tree_with_a_bus("/soc/serial@7e201400");
     assert_eq!(read_tree(&blob).serial.unwrap().address, 0xfe20_1000);
+}
+
+// ---------------------------------------------------------------------------
+// Con que numero llega un aparato del bus al IOMMU y al que lo interrumpe
+// ---------------------------------------------------------------------------
+
+/// Un nodo de la IORT: lo propio de su tipo, y los tramos de numeros.
+fn iort_node(kind: u8, own: &[u8], maps: &[[u32; 5]]) -> Vec<u8> {
+    let mut n = vec![kind, 0, 0, 0, 0, 0, 0, 0];
+    n.extend_from_slice(&(maps.len() as u32).to_le_bytes());
+    n.extend_from_slice(&(16 + own.len() as u32).to_le_bytes());
+    n.extend_from_slice(own);
+    for m in maps {
+        for v in m {
+            n.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let size = (n.len() as u16).to_le_bytes();
+    n[1..3].copy_from_slice(&size);
+    n
+}
+
+/// Dos SMMU: los buses de abajo salen por uno y los de arriba por el otro, y cada
+/// uno les pone **otro** numero. Darle al segundo el permiso con el numero del bus
+/// era no darselo a nadie.
+#[test]
+fn each_device_is_routed_to_its_own_smmu() {
+    let group = iort_node(0, &[1, 0, 0, 0, 7, 0, 0, 0], &[]);
+    let its_at = 48u32;
+    let smmu = |base: u64, maps: &[[u32; 5]]| {
+        let mut own = base.to_le_bytes().to_vec();
+        own.resize(52, 0);
+        iort_node(4, &own, maps)
+    };
+    let first = smmu(0x905_0000, &[[0, 0xFFFF, 0, its_at, 0]]);
+    // Este ademas declara su propio numero, que no es un tramo de los que pasan.
+    let second = smmu(0x906_0000, &[[0, 0, 99, its_at, 1], [0, 0xFFFF, 0x1_0000, its_at, 0]]);
+    let first_at = its_at + group.len() as u32;
+    let second_at = first_at + first.len() as u32;
+    let root = iort_node(2, &[0; 20], &[
+        [0, 0x7FFF, 0, first_at, 0],
+        [0x8000, 0x7FFF, 0x100, second_at, 0],
+    ]);
+
+    let mut body = 4u32.to_le_bytes().to_vec();
+    body.extend_from_slice(&48u32.to_le_bytes());
+    body.extend_from_slice(&[0; 4]);
+    for n in [group, first, second, root] {
+        body.extend(n);
+    }
+    let (xsdt, _fixed) = machine_with_acpi(&[acpi_table(b"IORT", &body)]);
+    let hw = read_hw(&xsdt);
+
+    assert_eq!(hw.iommu.expect("hay dos").units, [0x905_0000, 0x906_0000]);
+    assert_eq!(acpi::route(hw.streams, 0x10), Some((0x905_0000, 0x10)));
+    assert_eq!(acpi::route(hw.streams, 0x8003), Some((0x906_0000, 0x103)));
+    // Y al ITS, que son dos saltos: el numero que le puso el SMMU, corrido.
+    assert_eq!(acpi::route(hw.senders, 0x10), Some((7, 0x10)));
+    assert_eq!(acpi::route(hw.senders, 0x8003), Some((7, 0x1_0103)));
+    assert_eq!(acpi::route(hw.streams, 0x1_0000), None, "ese numero no es del bus");
+}
+
+#[test]
+fn a_gicv3_and_its_routes_come_out_of_the_tree() {
+    let mut b = Blob::new();
+    b.begin("");
+    b.cells("#address-cells", &[2]);
+    b.cells("#size-cells", &[2]);
+
+    // El bus, **antes** que los aparatos a los que apunta.
+    b.begin("pcie@10000000");
+    b.prop("compatible", b"pci-host-ecam-generic\0");
+    b.cells("reg", &[0x40, 0x1000_0000, 0, 0x1000_0000]);
+    b.cells("iommu-map", &[0, 5, 0, 0x100, 0x100, 6, 0x40, 0x100]);
+    b.cells("msi-map", &[0, 8, 0x2000, 0x1_0000]);
+    b.end();
+
+    b.begin("intc@8000000");
+    b.prop("compatible", b"arm,gic-v3\0");
+    b.cells("#redistributor-regions", &[2]);
+    b.prop("ranges", b"");
+    b.cells("reg", &[
+        0, 0x0800_0000, 0, 0x1_0000, 0, 0x080a_0000, 0, 0xf6_0000, 0x40, 0, 0, 0x400_0000,
+    ]);
+    b.begin("its@8080000");
+    b.prop("compatible", b"arm,gic-v3-its\0");
+    b.cells("phandle", &[8]);
+    b.cells("reg", &[0, 0x0808_0000, 0, 0x2_0000]);
+    b.end();
+    b.end();
+
+    for (phandle, base) in [(5, 0x905_0000), (6, 0x906_0000)] {
+        b.begin("smmuv3@9050000");
+        b.prop("compatible", b"arm,smmu-v3\0");
+        b.cells("phandle", &[phandle]);
+        b.cells("reg", &[0, base, 0, 0x2_0000]);
+        b.end();
+    }
+    b.end();
+
+    let blob = b.finish();
+    let hw = read_tree(&blob);
+    let gic = hw.interrupts.expect("el arbol lo declara");
+    assert_eq!(gic.redistributors, [
+        acpi::Span { base: 0x080a_0000, bytes: 0xf6_0000 },
+        acpi::Span { base: 0x40_0000_0000, bytes: 0x400_0000 },
+    ]);
+    assert_eq!(hw.its, [acpi::Its { id: 0x0808_0000, base: 0x0808_0000 }]);
+    assert_eq!(acpi::route(hw.streams, 8), Some((0x905_0000, 8)));
+    assert_eq!(acpi::route(hw.streams, 0x108), Some((0x906_0000, 0x48)));
+    assert_eq!(acpi::route(hw.senders, 8), Some((0x0808_0000, 0x2008)));
 }

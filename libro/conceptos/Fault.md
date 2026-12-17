@@ -79,18 +79,18 @@ Ahí Linux mata la tarea, marca el kernel como contaminado y **la máquina sigue
 |---|---|
 | **Decisiones** | D7 (faults estructurados), D11 (el kernel no deshace, pero cuenta) |
 | **Principios** | **P5 — los faults son datos, no muerte**; P4 (los números crudos viajan sin traducir); P2 |
-| **Dónde vive** | `kernel-core/src/fault.rs:24#pub enum Cause`, `kernel-core/src/fault.rs:73#pub struct Fault`, `kernel-core/src/protocol.rs:1948#fn write_outcome` |
+| **Dónde vive** | `kernel-core/src/fault.rs:24#pub enum Cause`, `kernel-core/src/fault.rs:76#pub struct Fault`, `kernel-core/src/protocol.rs:1965#fn write_outcome` |
 
 El agente **es un generador estocástico de código máquina**: va a estar mal seguido. Si el error se lleva puesta la máquina, el agente no se entera de nada y no puede corregir. Si el error vuelve como un dato, es una iteración más. Toda la nota cabe en esa frase.
 
-Así que un `exec` que falla **contesta**, con `ok: true` — el pedido se atendió; que el código haya fallado es su resultado, no un fallo del pedido (`kernel-core/src/protocol.rs:1909#es su resultado, y va adentro`). La respuesta trae:
+Así que un `exec` que falla **contesta**, con `ok: true` — el pedido se atendió; que el código haya fallado es su resultado, no un fallo del pedido (`kernel-core/src/protocol.rs:1926#es su resultado, y va adentro`). La respuesta trae:
 
 - **`cause`** normalizada a algo que significa lo mismo en toda arquitectura (`page-fault`, `invalid-opcode`, `divide-by-zero`, `protection`…).
 - **`raw` y `detail`** — los números que usó **esta** máquina, sin traducir. Si el kernel no sabe qué significan, la causa es `unknown` y los números viajan igual: no se le inventa significado (P4).
 - **`pc`** y **`address`**, cuando la causa la tiene.
 - **`registers`**, con los nombres de esta máquina (D3). Ver [[Registro]].
 
-Y un cuarto campo que **no** es un fault: **`cancelled`**. Si el código no volvió y venció el `deadline_ms` que el agente declaró, se lo corta y vuelve por el mismo camino, pero marcado aparte a propósito: *el código no hizo nada mal, se lo cortaron*, y para el que depura eso es información distinta (`kernel-core/src/fault.rs:162#pub struct Outcome`).
+Y un cuarto campo que **no** es un fault: **`cancelled`**. Si el código no volvió y venció el `deadline_ms` que el agente declaró, se lo corta y vuelve por el mismo camino, pero marcado aparte a propósito: *el código no hizo nada mal, se lo cortaron*, y para el que depura eso es información distinta (`kernel-core/src/fault.rs:165#pub struct Outcome`).
 
 **Lo que el kernel no hace: deshacer.** D11 es tajante y la razón es física, no económica:
 
@@ -100,7 +100,7 @@ Y un cuarto campo que **no** es un fault: **`cancelled`**. Si el código no volv
 Dos detalles de implementación que valen por sí solos:
 
 1. **Se puede volver incluso destruyendo el puntero de pila**, porque las excepciones entran en una pila aparte: IST en x86_64, `SP_EL1` en aarch64. Sin eso, romper `RSP` y después fallar escalaba a doble y triple fault. Ver [[31-La-pila-que-sobrevive]].
-2. **`Cause::resumable`** dice si tiene sentido seguir después: solo un breakpoint, que es un alto pedido a propósito. Lo demás volvería a fallar en la misma instrucción, para siempre (`kernel-core/src/fault.rs:66#pub fn resumable`). Eso es exactamente la diferencia entre fault y trap.
+2. **`Cause::resumable`** dice si tiene sentido seguir después: solo un breakpoint, que es un alto pedido a propósito. Lo demás volvería a fallar en la misma instrucción, para siempre (`kernel-core/src/fault.rs:69#pub fn resumable`). Eso es exactamente la diferencia entre fault y trap.
 
 Y P5 no se cumple solo por existir el mecanismo de `exec`: **el kernel también toca memoria que puede fallar.** `mem.read` y `mem.write` corren en el camino del protocolo, donde no había punto de recuperación, y en aarch64 leer con el ancho equivocado dejaba la máquina muda. Ahora van con el mismo punto que usa `exec`, armado alrededor de **una sola instrucción**, y el rechazo vuelve como `access-refused`. Ver [[MMIO]] y [[MMIO]].
 

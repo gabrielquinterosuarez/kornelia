@@ -89,7 +89,7 @@ El segundo es el que da sorpresas: la promoción cuesta compactar, y compactar f
 
 **El redondeo se ve en el protocolo.** Un `mem.claim` que pide `user: true` —memoria alcanzable sin privilegio, D27— **redondea el tamaño y la alineación al bloque**, porque el permiso no se puede decir más fino que eso (`kernel-core/src/claims.rs:177#pub fn claim`). Pedís 100 bytes y te devuelve 2 MiB. Eso es fragmentación interna con nombre y apellido, elegida a propósito — y el kernel **informa lo que quedó de verdad** en vez de contestar lo que le pediste (P4).
 
-**No se da por sentado que la máquina tenga páginas de 1 GiB.** Se pregunta, y si faltan el kernel avisa en vez de armar las tablas igual: el bit que dice "soy una página" se interpretaría como parte de una dirección y el salto sería a la nada (`kernel-x86_64/src/paging.rs:317#fn has_1gib_pages`). En aarch64 el grano se elige en `TCR_EL1` y se elige 4 KiB (`kernel-aarch64/src/paging.rs:325#TG0: grano de 4 KiB`), que es lo que hace que un bloque de nivel 1 sean 1 GiB justos.
+**No se da por sentado que la máquina tenga páginas de 1 GiB.** Se pregunta, y si faltan el kernel avisa en vez de armar las tablas igual: el bit que dice "soy una página" se interpretaría como parte de una dirección y el salto sería a la nada (`kernel-x86_64/src/paging.rs:317#fn has_1gib_pages`). En aarch64 el grano se elige en `TCR_EL1` y se elige 4 KiB (`kernel-aarch64/src/paging.rs:337#TG0: grano de 4 KiB`), que es lo que hace que un bloque de nivel 1 sean 1 GiB justos.
 
 **Qué se quitó:** no hay páginas grandes *opcionales*, porque no hay chicas — no hay demand paging, no hay promoción, no hay `khugepaged`. El tamaño de página no es una perilla que el agente gire: es una consecuencia de D12.
 

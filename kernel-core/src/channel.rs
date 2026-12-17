@@ -301,11 +301,36 @@ pub struct Doorbell {
     pub count: usize,
     /// El numero de timbre, para poder informarlo.
     pub id: u32,
+    /// Como se hacen esas escrituras.
+    pub how: How,
+}
+
+/// Como se hace una escritura de las que tocan un timbre.
+///
+/// Casi siempre es memoria. Pero hay maquinas donde el controlador dejo de vivir
+/// ahi, y decirlo igual seria mandar al agente a escribir donde no hay nadie (P4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum How {
+    /// Una escritura comun.
+    Memory,
+    /// La direccion es el numero de un registro del procesador, que se escribe con
+    /// una instruccion aparte y pide privilegio: los MSR de x86_64.
+    Register,
+}
+
+impl How {
+    pub fn code(&self) -> &'static str {
+        match self {
+            How::Memory => "memory",
+            How::Register => "msr",
+        }
+    }
 }
 
 impl Doorbell {
     pub const fn blank() -> Self {
-        Self { writes: [(0, 0, 0); 2], count: 0, id: 0 }
+        Self { writes: [(0, 0, 0); 2], count: 0, id: 0, how: How::Memory }
     }
 }
 

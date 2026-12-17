@@ -192,33 +192,31 @@ extern "sysv64" fn ap_main(slot: u64) -> ! {
 
 /// El identificador de este nucleo, tal como lo nombra la maquina.
 pub fn this_core() -> u64 {
-    // Hoja 1 de CPUID: los 8 bits de arriba de EBX son el APIC ID, que es el
-    // mismo numero con el que la MADT nombra a cada nucleo.
+    // Hoja 11 de CPUID, si esta: el numero entero, de 32 bits. Es el mismo con el que
+    // la MADT nombra a cada nucleo.
+    if core::arch::x86_64::__cpuid(0).eax >= 11 {
+        let r = core::arch::x86_64::__cpuid_count(11, 0);
+        if r.ebx != 0 {
+            return r.edx as u64;
+        }
+    }
+    // Y si no, la 1: los 8 bits de arriba de EBX.
     let r = core::arch::x86_64::__cpuid(1);
     (r.ebx >> 24) as u64
 }
 
 // --- El APIC ----------------------------------------------------------------
 
-/// Registro de control de interrupciones: la parte de abajo dispara el envio.
+/// Registro de control de interrupciones.
 const ICR_LOW: u64 = 0x300;
-/// La parte de arriba, donde va a quien se le manda.
-const ICR_HIGH: u64 = 0x310;
 /// Bit 12 del ICR: todavia no se entrego lo anterior.
 const TAKEN: u32 = 1 << 12;
 
-unsafe fn apic_read(base: u64, reg: u64) -> u32 {
-    core::ptr::read_volatile((base + reg) as *const u32)
-}
-
-unsafe fn apic_write(base: u64, reg: u64, v: u32) {
-    core::ptr::write_volatile((base + reg) as *mut u32, v);
-}
-
-/// Espera a que el APIC termine de entregar lo anterior.
-unsafe fn wait_for_delivery(base: u64) {
+/// Espera a que el APIC termine de entregar lo anterior. Por registros del
+/// procesador ese bit no existe y lee cero: no hay nada que esperar.
+unsafe fn wait_for_delivery() {
     let mut rounds = 0;
-    while apic_read(base, ICR_LOW) & TAKEN != 0 && rounds < 1_000_000 {
+    while crate::irq::apic_read(ICR_LOW) & TAKEN != 0 && rounds < 1_000_000 {
         core::hint::spin_loop();
         rounds += 1;
     }
@@ -248,23 +246,19 @@ fn delay(us: u64) {
 ///
 /// # Safety
 ///
-/// `base` tiene que ser la direccion del APIC local, mapeada no cacheable.
-unsafe fn init_sipi(base: u64, apic_id: u64, vector: u8) {
-    let target = (apic_id as u32) << 24;
-
+/// El APIC de este nucleo tiene que estar encendido.
+unsafe fn init_sipi(apic_id: u64, vector: u8) {
     // INIT: lo deja en un estado conocido.
-    apic_write(base, ICR_HIGH, target);
-    apic_write(base, ICR_LOW, 0x0000_4500);
-    wait_for_delivery(base);
+    crate::irq::send(apic_id, 0x0000_4500);
+    wait_for_delivery();
     delay(10_000); // lo que pide Intel: diez milisegundos
 
     // SIPI: le dice en que pagina arrancar. Se manda dos veces porque asi lo
     // pide Intel — la primera se puede perder si el nucleo todavia estaba
     // saliendo del INIT.
     for _ in 0..2 {
-        apic_write(base, ICR_HIGH, target);
-        apic_write(base, ICR_LOW, 0x0000_4600 | vector as u32);
-        wait_for_delivery(base);
+        crate::irq::send(apic_id, 0x0000_4600 | vector as u32);
+        wait_for_delivery();
         delay(200);
     }
 }
@@ -275,15 +269,15 @@ unsafe fn init_sipi(base: u64, apic_id: u64, vector: u8) {
 ///
 /// Las tablas de paginas y la captura de faults tienen que estar puestas.
 pub unsafe fn start(hw: &Hardware, id: u64, slot: usize) -> Result<(), cores::Error> {
-    let Some(apic) = hw.interrupts.filter(|i| i.kind == "apic") else {
+    if hw.interrupts.filter(|i| i.kind == "apic").is_none() || !crate::irq::is_on() {
         return Err(cores::Error::NoMechanism);
-    };
+    }
     if slot >= cores::MAX {
         return Err(cores::Error::TableFull);
     }
-    // El destino va en ocho bits, y el ultimo quiere decir "todos". Un numero
-    // mas grande, recortado, es el de otro nucleo — y arrancarlo es resetearlo.
-    if id >= 0xFF {
+    // Segun el modo del APIC, el destino puede ser de ocho bits. Un numero mas
+    // grande, recortado, es el de otro nucleo — y arrancarlo es resetearlo.
+    if !crate::irq::reaches(id) {
         return Err(cores::Error::NotSupported);
     }
 
@@ -318,6 +312,6 @@ pub unsafe fn start(hw: &Hardware, id: u64, slot: usize) -> Result<(), cores::Er
     p.add(3).write(slot as u64);
     p.add(4).write(crate::paging::levels_bit());
 
-    init_sipi(apic.address, id, (TRAMPOLINE >> 12) as u8);
+    init_sipi(id, (TRAMPOLINE >> 12) as u8);
     Ok(())
 }
