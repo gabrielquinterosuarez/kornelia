@@ -83,14 +83,14 @@ Cuando no alcanza y no hay a dónde sacar, corre `oom_kill_process` (`mm/oom_kil
 | | |
 |---|---|
 | **Decisiones** | D12 (identity map, páginas de 1 GiB), D13 (un solo agente), D27 (permiso por bloque) |
-| **Dónde vive** | El plan en `kernel-core/src/paging.rs:1#El plan de mapeo (D12)`; las tablas en `kernel-x86_64/src/paging.rs:111#pub unsafe fn install` y `kernel-aarch64/src/paging.rs:130#pub unsafe fn install` |
+| **Dónde vive** | El plan en `kernel-core/src/paging.rs:1#El plan de mapeo (D12)`; las tablas en `kernel-x86_64/src/paging.rs:117#pub unsafe fn install` y `kernel-aarch64/src/paging.rs:141#pub unsafe fn install` |
 
 **Hay memoria virtual y está prendida.** El kernel arma tablas propias y las carga: la MMU traduce cada acceso. Lo que pasa es que traduce **identity map** —virtual igual a física— así que hace el trabajo entero para devolver la dirección que entró.
 
 De las tres propiedades de arriba, Kornelia usa una:
 
 - **Reubicación: no.** No hace falta. El agente pide un rango con `mem.claim` y le dicen cuál le tocó; después pone su código ahí. No hay nada compilado para una dirección fija que haya que acomodar.
-- **Aislamiento: sí, pero uno solo.** No entre programas —hay un solo agente (D13)— sino entre el **kernel** y el código del agente: un bloque marcado como alcanzable sin privilegio (`kernel-x86_64/src/paging.rs:262#const USER: u64 = 1 << 2;`, `kernel-aarch64/src/paging.rs:289#const AP_USER: u64 = 0b01 << 6;`) es lo que hace posible `exec supervised` (D27). Y eso **no es una política del kernel**: el agente declara con qué privilegio quiere correr y el hardware hace cumplir lo declarado (P6).
+- **Aislamiento: sí, pero uno solo.** No entre programas —hay un solo agente (D13)— sino entre el **kernel** y el código del agente: un bloque marcado como alcanzable sin privilegio (`kernel-x86_64/src/paging.rs:334#const USER: u64 = 1 << 2;`, `kernel-aarch64/src/paging.rs:398#const AP_USER: u64 = 0b01 << 6;`) es lo que hace posible `exec supervised` (D27). Y eso **no es una política del kernel**: el agente declara con qué privilegio quiere correr y el hardware hace cumplir lo declarado (P6).
 - **Sobrecompromiso: no, y a propósito.** Un `mem.claim` devuelve memoria que existe. No hay entrada sin presente que se llene después, porque no hay de dónde llenarla.
 
 ### Por qué no hay swap, y por qué no lo va a haber
@@ -112,8 +112,8 @@ No es que falte: **falta el piso entero**. El swap necesita tres cosas que este 
 | En Linux: la máquina "tiene RAM libre" y el OOM killer mata igual. | La promesa no era memoria: era espacio de direcciones. `Committed_AS` pasó el límite, o el `vm_area_struct` se quiso respaldar y no había marco. |
 | En Linux: todo se pone lentísimo y el disco no para. | *Thrashing*: el conjunto de trabajo no entra en RAM y cada acceso se va al swap. Se ve en `pswpin`/`pswpout` de `/proc/vmstat`. |
 | Kornelia arranca y avisa `mem.claim cannot be enabled like this.` | El `install` falló y se siguió con las tablas del [[Firmware|firmware]], que viven en memoria que el mapa informa como **libre**: `mem.claim` se las podría entregar al agente. |
-| Kornelia dice `the hardware does NOT enforce it`. | El bit de usuario está puesto pero SMEP no se pudo prender ([[QEMU]] lo deja apagado). El permiso se marca y no separa nada — y se dice, porque una garantía que no se cumple es peor que no tenerla: `kernel-core/src/paging.rs:158#pub struct Mapping`. |
-| Pediste 100 bytes alcanzables sin privilegio y te dieron 2 MiB. | No es un bug: el permiso no se puede decir más fino que un bloque de la tabla, así que el pedido redondea (`kernel-core/src/claims.rs:157#pub fn claim`). Ver [[Pagina]]. |
+| Kornelia dice `the hardware does NOT enforce it`. | El bit de usuario está puesto pero SMEP no se pudo prender ([[QEMU]] lo deja apagado). El permiso se marca y no separa nada — y se dice, porque una garantía que no se cumple es peor que no tenerla: `kernel-core/src/paging.rs:154#pub struct Mapping`. |
+| Pediste 100 bytes alcanzables sin privilegio y te dieron 2 MiB. | No es un bug: el permiso no se puede decir más fino que un bloque de la tabla, así que el pedido redondea (`kernel-core/src/claims.rs:177#pub fn claim`). Ver [[Pagina]]. |
 | Un aparato responde por [[MMIO]] pero el DMA que le pediste no llega. | Ese acceso no pasa por la MMU: pasa por el [[IOMMU|IOMMU]], que traduce aparte y con tablas propias. |
 
 ## Práctica

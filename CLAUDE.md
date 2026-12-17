@@ -98,9 +98,10 @@ Arranca por UEFI en x86_64 y aarch64, le toma la máquina al firmware y **habla
 CBOR** por el cordón umbilical. Corre sobre pila y tablas de páginas propias, y
 captura los faults en vez de reiniciarse. **El núcleo que atiende duerme entre
 pedidos**: el cable serie tiene timbre (interrupción), así que ya no gira
-preguntando. Y el cable **está donde la máquina dice**: se arranca con una
-dirección horneada porque hay que poder hablar antes de leer nada, pero apenas
-la tabla SPCR dice dónde está la consola, el kernel se muda ahí (P4).
+preguntando. Y el cable **está donde la máquina dice**, desde la primera letra
+(P4): antes se arrancaba con una dirección horneada, la de la máquina de prueba,
+y en otra placa ahí hay otra cosa. Si la máquina no dice dónde está su puerto, o
+no es uno que el kernel sepa manejar, ese cable no existe y queda la pantalla.
 
 **Los once verbos andan, y enteros en las dos arquitecturas.** El único que sigue
 siendo solo de x86_64 es `irq.install_raw`, porque en aarch64 no hay un camino
@@ -168,9 +169,9 @@ de configuración en aarch64; la MCFG de ACPI sí, y se suma al mapa donde el ma
 se arma. Antes el kernel publicaba una dirección que él mismo hacía inalcanzable.
 
 **Y la memoria que el kernel necesita para sí figura como suya.** En x86_64 el
-trampolín con el que se arrancan los otros núcleos pasa por una página baja y
-fija, que el firmware informa como libre: si el agente la reclamaba, el kernel se
-quedaba sin poder arrancar núcleos. Se arregla **en el mapa** —esa página sale
+trampolín con el que se arrancan los otros núcleos pasa por dos páginas bajas y
+fijas, que el firmware informa como libres: si el agente las reclamaba, el kernel se
+quedaba sin poder arrancar núcleos. Se arregla **en el mapa** —esas páginas salen
 como `kernel` y el firmware la parte en dos pedazos libres a los lados— y no con
 un chequeo al reclamar, porque un chequeo haría que `describe memory` diga
 "libre" sobre algo que `mem.claim` rechaza: dos respuestas distintas a la misma
@@ -381,18 +382,33 @@ Lo que sigue viviendo en Python, del lado del cliente, es **la red**: el driver 
 placa y el transporte de D5. Y no hay un `blob.bin` en el repo, a propósito: es
 reemplazable (D20) y se compila con `./scripts/build-blob.sh`.
 
+**Y un handler del agente que falla es un dato** (P5). Corre con privilegio y en
+medio de cualquier cosa, así que su fault llegaba al mismo lugar que uno del
+kernel y detenía la máquina. Ahora va con punto de recuperación: queda anotado en
+`describe {what:["handlers"]}`, su interrupción se calla, y la máquina sigue. Y
+`release` lo desinstala, que es la única forma de sacarlo.
+
+**Y cada canal tiene su propio buffer** (D17). Con uno solo, medio pedido por el
+buzón —un datagrama que se pierde alcanza— dejaba sordo al cable. Además, un
+pedido que queda a medias y se calla tres segundos se descarta: es lo que hace que
+el agente se pueda ir en cualquier momento y volver (D14).
+
 El portón es `./scripts/check.sh`: frontera + idioma + **las citas del libro** +
 los tests + compila las
 dos + las bootea en QEMU y les habla el protocolo con `scripts/client.py`, les hace
 cargar un programa del disco con el blob compilado, **y
 bootea aarch64 una vez más sin ACPI** para que el device tree no sea una
-intención.
+intención. Y al final **máquinas distintas de las de siempre**: con 8 GiB, con un
+IOMMU de tres niveles, en EL2, con un GICv3. Cada una de esas no arrancaba o
+quedaba muda, y las dos de siempre no lo mostraban.
 Corrélo antes de commitear; CI corre exactamente ese script.
 
 ## Lo que sigue
 
 **No queda ningún verbo sin hacer, ni nada que ande en una arquitectura y no en la
-otra, ni ninguna deuda abierta** (§7 de `docs/DISENO.md` está entera en resuelto).
+otra.** El 16 de diciembre de 2026 se auditó todo el código: `docs/AUDITORIA.md` dice
+qué se encontró, qué se arregló, y **qué quedó escrito pero sin probar** porque hace
+falta una máquina que QEMU no imita.
 Las preguntas abiertas siguen en §8. Lo que sigue son cosas que ninguna deuda
 cubría todavía:
 
@@ -407,7 +423,8 @@ cubría todavía:
    quién contestarle. Sin cliente, la máquina tiene que responder ARP y sacar de cada
    pedido a quién contestarle. Queda por decidir de dónde sale su dirección IP.
 2. **Correrlo en una máquina de verdad.** Todo lo que dice este archivo está comprobado en
-   QEMU y nada en silicio.
+   QEMU y nada en silicio. Lo que se sabía que iba a fallar está arreglado; falta lo que
+   no se sabe.
 3. **El buzón entrega bytes, no mensajes, y por ahora eso lo paga el agente.** El
    transporte no puede saber dónde termina una respuesta sin decodificar CBOR, así
    que es un caño y quien arma los mensajes son las puntas. Anda, y para el cliente
@@ -461,6 +478,38 @@ cubría todavía:
 Bugs que aparecieron una vez, no se ven venir, y **no se parecen a su causa**.
 Están acá para no volver a pagarlos:
 
+- **Las dos máquinas de prueba eran siempre las mismas dos.** CI nunca dio verde y
+  nadie sabía por qué: el QEMU de esa distribución arma el IOMMU con tres niveles de
+  tablas y el de acá con cuatro, y el kernel daba cuatro por sentado sin preguntar.
+  Ahí **todo** DMA se negaba, declarado o no. Lo mismo con el disco en el bus cero,
+  con menos de 4 GiB de RAM, con EL1. Que ande en las dos arquitecturas no alcanza si
+  siempre es la misma máquina de cada una.
+- **Lo que hay al volver a entrar al kernel no lo puso el kernel.** El código sin
+  privilegio no puede tapar las interrupciones, pero sí cambiar un registro de
+  segmento o prender el paso a paso, y el kernel volvía creyendo que todo estaba como
+  lo dejó. Tres instrucciones mataban la máquina desde anillo 3. La regla: **en cada
+  entrada se establece todo lo que el kernel da por sentado**, y en cada desvío, las
+  banderas son las del kernel y no las de lo que se estaba corriendo.
+- **Un aviso que llega antes de que haya a quién avisarle se pierde.** Un plazo de
+  cero milisegundos vencía antes de que `exec` armara el punto de recuperación; el
+  handler no encontraba qué cortar, lo descartaba, y el bucle quedaba corriendo para
+  siempre. Pasa en las dos puntas: el corte que llega temprano y el NMI que llega
+  tarde. Se arregla dejando la marca y mirándola con los timbres cerrados justo antes
+  de saltar.
+- **En ARM, a dónde vuelve una excepción está en un registro único por núcleo.** Una
+  interrupción entre escribir `ELR_EL1` y hacer `eret` lo pisa. En x86 eso va en la
+  pila y no pasa. Cualquier camino que se pueda anidar lo tiene que guardar.
+- **Un permiso que se da a medias no lo puede sacar nadie.** `dma.allow` ponía páginas
+  hasta quedarse sin tablas, contestaba error, y no lo anotaba: el aparato quedaba con
+  acceso y `release` no tenía de dónde enterarse. Si algo falla por la mitad, se deshace
+  ahí, y se pregunta si hay lugar **antes** de tocar el silicio.
+- **Una prueba que busca un pedazo de texto la puede aprobar otra.** El portón buscaba
+  `exec: ok`, y `handler durante exec: ok` lo contiene: la prueba más importante del
+  proyecto podía fallar sin que se notara. Ahora se busca el renglón entero y además se
+  mira con qué código salió el cliente.
+- **El portón creía en un plazo que no existía.** La prueba del transporte pedía
+  `deadline_ms` con `wait: false`, y el kernel lo ignoraba sin decirlo. Se vio recién al
+  hacer que lo rechace. Ignorar un argumento que se entiende es mentir.
 - **El punto de recuperación era uno solo, y anidarlo lo borraba.** `mem.read` y
   `mem.write` arman el mismo punto de recuperación que usa `exec` para poder
   volver de un acceso que la máquina rechaza (P5). Pero al terminar lo dejaban
@@ -607,7 +656,8 @@ respuesta. Las letras se sacan antes de commitear.
 **Las máquinas de prueba llevan aparatos a propósito.** `scripts/run-*.sh`
 arrancan QEMU con IOMMU (`-device intel-iommu`, `-machine virt,iommu=smmuv3`) y
 con `-device edu`, que es un motor de DMA que se maneja con cuatro escrituras.
-Sin ese aparato, `dma.allow` no se podría probar contra nada real.
+Sin ese aparato, `dma.allow` no se podría probar contra nada real. Y el disco
+cuelga **de un puente**, en un bus propio, como en una PC.
 
 ## El libro (`libro/`)
 
@@ -653,5 +703,8 @@ SOCKET=/tmp/kornelia.sock ./scripts/run-x86_64.sh &   # el cable sale por un soc
 ./scripts/client.py --net           # el driver de red: un ARP de ida y vuelta
 ./scripts/client.py --udp           # un datagrama del host al agente y la vuelta
 ./scripts/client.py --transport     # D5: el kernel contesta el protocolo por red
+./scripts/client.py --hostile       # todo lo que alguna vez dejo muda la maquina
+./scripts/client.py --qemu "-m 8G" --memory          # con otra maquina
+IOMMU_BITS=39 ./scripts/client.py --dma              # un IOMMU de tres niveles
 ./scripts/check.sh                  # el porton entero
 ```

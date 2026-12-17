@@ -89,19 +89,19 @@ earlyprintk=serial,ttyS0,115200   # la version vieja de x86, con la direccion ho
 | | |
 |---|---|
 | **Decisiones** | D5 (el cordón umbilical, no el transporte), D4 (el único driver del kernel), D17 (se contesta por donde llegó), D26 (el serie va crudo) |
-| **Dónde vive** | `kernel-x86_64/src/uart.rs:6#const COM1: u16 = 0x3F8;` y `kernel-aarch64/src/uart.rs:19#const BUILT_IN: u64 = 0x0900_0000;`; el buzón en `kernel-core/src/serial.rs:42#const SIZE: usize = 64 * 1024 + 1;` |
+| **Dónde vive** | `kernel-x86_64/src/uart.rs:6#const COM1: u16 = 0x3F8;` y `kernel-aarch64/src/uart.rs:9#la dice la máquina, o no hay`; el buzón en `kernel-core/src/serial.rs:42#const SIZE: usize = 64 * 1024 + 1;` |
 
 **Es el único driver que el kernel lleva adentro**, y el comentario lo dice con todas las letras: `kernel-x86_64/src/uart.rs:4#y por eso es el único que el kernel lleva adentro (D4)`. Todo lo demás lo escribe el agente ([[Driver]]).
 
-**Es lo primero que se hace, antes de pedirle la máquina al [[Firmware|firmware]]:** `kernel-x86_64/src/main.rs:281#uart::init();`, con el comentario *"si lo que sigue falla, hace falta poder contarlo"*.
+**Es lo primero que se hace, antes de pedirle la máquina al [[Firmware|firmware]]:** `kernel-x86_64/src/main.rs:295#uart::init();`, con el comentario *"si lo que sigue falla, hace falta poder contarlo"*.
 
 ### Arranca con una dirección horneada y se muda
 
 Acá está la aplicación más limpia de P4 que tiene el proyecto. Hay una dirección escrita a mano porque **hay que poder hablar antes de leer ninguna tabla**: si el arranque se cuelga leyendo [[ACPI]], lo único que queda para contarlo es el cable.
 
-Pero es el punto de partida, no la respuesta. Apenas la tabla SPCR (`kernel-core/src/acpi.rs:579#unsafe fn read_spcr`) dice dónde tiene la máquina su consola, el kernel **se muda** ahí: `kernel-aarch64/src/uart.rs:49#pub unsafe fn move_to`. La mudanza va temprano y con la menor cantidad posible de cosas ya hechas (`kernel-core/src/lib.rs:87#move_to_reported_serial(p, &machine, &hw);`), porque si la dirección nueva fuera mala el cordón se pierde ahí mismo.
+Pero es el punto de partida, no la respuesta. Apenas la tabla SPCR (`kernel-core/src/acpi.rs:693#unsafe fn read_spcr`) dice dónde tiene la máquina su consola, el kernel **se muda** ahí: `kernel-aarch64/src/uart.rs:46#pub unsafe fn move_to`. La mudanza va temprano y con la menor cantidad posible de cosas ya hechas (`kernel-core/src/lib.rs:87#move_to_reported_serial(p, &machine, &hw);`), porque si la dirección nueva fuera mala el cordón se pierde ahí mismo.
 
-Y **si se mudó o no se publica**: `kernel-aarch64/src/uart.rs:35#pub fn from_machine`. Es la diferencia entre "anda" y "anda **porque la máquina dijo dónde**", que es lo único que hace que ande en otra placa.
+Y **si se mudó o no se publica**: `kernel-aarch64/src/uart.rs:32#pub fn from_machine`. Es la diferencia entre "anda" y "anda **porque la máquina dijo dónde**", que es lo único que hace que ande en otra placa.
 
 ### El cable es el cordón, no el transporte (D5)
 
@@ -110,14 +110,14 @@ El UART es lentísimo. La decisión no es "el protocolo va por serie": es que el
 ### Qué sale por ahí
 
 - **ASCII puro** (regla 4 del proyecto). El kernel manda **bytes**, no texto: los acentos salen rotos porque nadie del otro lado acordó una codificación.
-- **Y en inglés**: `kernel-core/src/lib.rs:476#== agent-centric kernel ==`. Lo que el kernel *dice* es parte del protocolo, y el operador que este proyecto supone es un agente (D1).
+- **Y en inglés**: `kernel-core/src/lib.rs:505#== agent-centric kernel ==`. Lo que el kernel *dice* es parte del protocolo, y el operador que este proyecto supone es un agente (D1).
 - **Hasta la marca.** `kernel-core/src/lib.rs:124#u.line(protocol::MARKER);` es lo último legible: de ahí en adelante lo que sale es CBOR (D6), y cualquier texto posterior es basura para el cliente.
 
 ### El timbre y el buzón
 
-El núcleo que atiende **duerme** entre pedidos: el UART tiene el bit de "avisá cuando llegue" prendido (`kernel-aarch64/src/uart.rs:85#pub fn enable_rx_interrupt`) y el handler deja los bytes en un anillo, del que el bucle los saca al despertar. Ver [[38-Dormir-en-vez-de-girar]].
+El núcleo que atiende **duerme** entre pedidos: el UART tiene el bit de "avisá cuando llegue" prendido (`kernel-aarch64/src/uart.rs:95#pub fn enable_rx_interrupt`) y el handler deja los bytes en un anillo, del que el bucle los saca al despertar. Ver [[38-Dormir-en-vez-de-girar]].
 
-Cuántos bytes aguanta ese anillo y **cuántos se perdieron** son estado de la máquina, así que se publican: `describe {what:["cable"]}`, en `kernel-core/src/protocol.rs:2041#fn write_cable`. El portón exige que el contador sea cero.
+Cuántos bytes aguanta ese anillo y **cuántos se perdieron** son estado de la máquina, así que se publican: `describe {what:["cable"]}`, en `kernel-core/src/protocol.rs:2269#fn write_cable`. El portón exige que el contador sea cero.
 
 ## Cómo se ve roto
 

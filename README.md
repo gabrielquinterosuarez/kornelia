@@ -292,7 +292,7 @@ grep -ao '[a-z0-9-]*@[0-9a-f]*' virt.dtb | sort -u
 | `kernel-core/src/cores.rs` | Los núcleos que el agente tiene reclamados (D13). |
 | `kernel-core/src/paging.rs` | El **plan** de mapeo: qué va cacheable y qué no (D12). |
 | `kernel-core/src/stack.rs` | La pila propia del kernel, verificada contra el mapa real. |
-| `kernel-core/src/tests.rs` | 104 tests que corren en la máquina de desarrollo, sin bootear nada. |
+| `kernel-core/src/tests.rs` | 116 tests que corren en la máquina de desarrollo, sin bootear nada. |
 | `kernel-core/src/work.rs` | El buzón por núcleo: cómo se le da trabajo a un núcleo reclamado. |
 | `boot-uefi/` | El entorno de arranque UEFI, compartido por las dos arquitecturas. Sin `asm!`. |
 | `kernel-x86_64/` | Arranque UEFI + UART 16550 en puertos de E/S. |
@@ -323,6 +323,11 @@ equivocada leyendo lo de arriba.
   quiere decir "ethernet" y abajo de esa clase cada modelo tiene registros que no
   se parecen en nada. D20 ya lo anticipaba al hablar de "una lista conocida": la
   lista existe porque no hay forma de no tenerla.
+- **No maneja GICv3**, el controlador de interrupciones de los ARM más nuevos. Lo
+  reconoce, lo dice y contesta igual, pero preguntándole al cable en vez de dormir, y
+  sin poder arrancar otros núcleos.
+- **Se auditó entero** el 2026-12-16: [`docs/AUDITORIA.md`](docs/AUDITORIA.md) dice qué
+  se encontró, y qué quedó escrito sin poder probarse en QEMU.
 - **No hay INTx**, el camino viejo de interrupciones de PCI. Saber qué cable le
   toca a un aparato pide interpretar AML, que es un lenguaje entero adentro de
   ACPI. MSI lo hace innecesario y es lo que usan los aparatos de hoy.
@@ -335,8 +340,7 @@ equivocada leyendo lo de arriba.
 
 ## Lo que sigue
 
-**Los once verbos andan en las dos arquitecturas y no queda ninguna deuda
-abierta** (`docs/DISENO.md` §7 está entera en resuelto). El kernel está terminado
+**Los once verbos andan en las dos arquitecturas.** El kernel está terminado
 en el sentido que importa: el agente sube código máquina, lo corre con el
 privilegio que declara, y si falla recibe el fault como dato.
 

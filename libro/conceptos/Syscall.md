@@ -70,13 +70,13 @@ Tres cosas de Linux que vale conocer:
 |---|---|
 | **Decisiones** | D27 (`supervised` necesita una puerta de vuelta), D3 (nada específico de arquitectura en el protocolo), D18 (el blob no necesita puerta) |
 | **Principios** | **P4 — la máquina se describe a sí misma**; P3 |
-| **Dónde vive** | `kernel-x86_64/src/exec.rs:57#pub const WINDOW_VECTOR: usize = 0x80`, `kernel-aarch64/src/exec.rs:45#pub const RETURN_BYTES`, `kernel-core/src/protocol.rs:772#w.bytes(P::EXEC_RETURN)` |
+| **Dónde vive** | `kernel-x86_64/src/exec.rs:57#pub const WINDOW_VECTOR: usize = 0x80`, `kernel-aarch64/src/exec.rs:45#pub const RETURN_BYTES`, `kernel-core/src/protocol.rs:879#w.bytes(P::EXEC_RETURN)` |
 
 Acá no hay tabla de syscalls, porque no hay servicios que pedir desde `exec`: los once verbos llegan por el cable, no por un trap. Lo que hay es **una sola puerta con un solo significado**: *terminé*.
 
 El proyecto la llama **la ventanilla**. Desde anillo 3 un `ret` no vuelve —se entró por un `iretq` y no por un `call`— así que el código `supervised` termina invocando el trap, y el kernel aterriza en el mismo lugar donde termina un `exec` que volvió solo.
 
-- x86_64: `int 0x80`, o sea los bytes `CD 80` (`kernel-x86_64/src/exec.rs:60#pub const RETURN_BYTES`). Es la **única** entrada de la IDT con `DPL=3` — las demás son de anillo 0, así que el agente no puede invocar ninguna otra: `kernel-x86_64/src/idt.rs:369#las demas son de anillo 0`, `kernel-x86_64/src/idt.rs:377#idt.0[crate::exec::WINDOW_VECTOR]`.
+- x86_64: `int 0x80`, o sea los bytes `CD 80` (`kernel-x86_64/src/exec.rs:60#pub const RETURN_BYTES`). Es la **única** entrada de la IDT con `DPL=3` — las demás son de anillo 0, así que el agente no puede invocar ninguna otra: `kernel-x86_64/src/idt.rs:421#las demas son de anillo 0`, `kernel-x86_64/src/idt.rs:429#idt.0[crate::exec::WINDOW_VECTOR]`.
 - aarch64: `svc #0`, o sea `01 00 00 D4`.
 
 Y acá está lo que hace a esta nota parte de este libro:
@@ -95,7 +95,7 @@ Y un contraste que aclara todo el concepto: **el blob usa dos ventanillas distin
 
 Son dos puertas y no un registro que las distinga por dos razones: el código que vuelve ya usa el primer registro para su resultado, y dos puertas con dos significados **se leen**. Los bytes de las dos los publica `describe {what:["exec"]}`, así que el agente no los tiene horneados (D3, P4).
 
-Al entrar, el blob recibe en el primer registro de argumento **su propia dirección, y nada más** (`blob/src/main.rs:90#pub extern "win64" fn blob_entry`). Con eso alcanza: todo lo demás lo pide por la puerta de servicio, y adentro es el mismo `dispatch` de los once verbos con un origen más.
+Al entrar, el blob recibe en el primer registro de argumento **su propia dirección, y nada más** (`blob/src/main.rs:80#pub extern "win64" fn blob_entry`). Con eso alcanza: todo lo demás lo pide por la puerta de servicio, y adentro es el mismo `dispatch` de los once verbos con un origen más.
 
 ## Cómo se ve roto
 

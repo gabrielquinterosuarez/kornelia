@@ -2,7 +2,11 @@
 
 Se leyó todo el código en cinco zonas con las mismas nueve preguntas: entradas extremas, simetría
 entre tomar y devolver, concurrencia, hardware, paridad entre arquitecturas, silencios, esperas,
-comentarios falsos y desperdicio. Es una foto de ese día: cuando algo se arregla, se tacha acá.
+comentarios falsos y desperdicio.
+
+**Los 60 están arreglados**, salvo donde dice otra cosa en *Lo que quedó*. Lo de abajo está escrito
+en presente porque es lo que se encontró, no lo que hay. Las pruebas que lo sostienen son
+`client.py --hostile`, `--errors`, y el último paso del portón.
 
 **Cuánto creerle a cada uno:**
 
@@ -83,7 +87,7 @@ comentarios falsos y desperdicio. Es una foto de ese día: cuando algo se arregl
 | # | Qué pasa | Dónde | Certeza |
 |---|---|---|---|
 | 49 | **La prueba de `exec` no está vigilada.** Se busca `exec: ok`, y `handler durante exec: ok` también lo contiene. | `check.sh` | LEÍDO |
-| 50 | **CI nunca dio verde:** las dos corridas que hay fallaron en el portón (2026-09-15). Los registros ya expiraron y la causa no se sabe. | GitHub Actions | PROBADO |
+| 50 | **CI nunca dio verde:** las dos corridas que hay fallaron en el portón (2026-09-15). Reproducido en un Ubuntu 24.04: el QEMU de ahí arma el IOMMU de Intel con tres niveles de tablas, el kernel suponía cuatro, y **todo** DMA se negaba. | `iommu.rs` | PROBADO |
 | 51 | **La primera falla corta el portón** y tapa las demás: un `grep` de diagnóstico sin resultados lo mata por `pipefail`. | `check.sh` | PROBADO |
 | 52 | `irq.install_raw` no lo llama ninguna prueba. | `client.py` | LEÍDO |
 | 53 | La prueba de D29 pasa aunque se borre la regla: otro chequeo rechaza el mismo pedido. | `client.py`, `test_supervised` | LEÍDO |
@@ -105,3 +109,28 @@ comentarios falsos y desperdicio. Es una foto de ese día: cuando algo se arregl
 - `listen` sobre un rango que la máquina no informó: contesta `no-mailbox-magic`.
 - `user: true` con un tamaño enorme: se rechaza.
 - El bit DF prendido desde `supervised`: no se vio daño, aunque el kernel tampoco lo limpia.
+
+## Lo que quedó
+
+**Escrito y sin probar**, porque hace falta una máquina que QEMU no imita o no se armó acá. Es lo
+primero para mirar si en hierro de verdad algo no anda:
+
+- varias unidades de VT-d, y la memoria que el firmware reserva para un aparato (RMRR). Si el
+  aparato está detrás de un puente, esa reserva no se respeta;
+- salir del modo x2APIC, y tablas de páginas de cinco niveles;
+- un IOMMU que no mira las cachés del CPU, y un SMMU de menos de 44 bits;
+- el mantenimiento de cachés y las barreras de ARM: en QEMU no hay cachés que ensuciar;
+- un device tree con buses que ven el mundo corrido (sólo en los tests);
+- una PC sin puerto serie (la detección está; QEMU siempre pone uno).
+
+**Sin hacer:**
+
+- **GICv3.** El kernel lo reconoce, lo dice y contesta preguntándole al cable; no duerme ni despierta
+  otros núcleos. Es un driver nuevo.
+- **Varios SMMU en ARM.** Se programa el primero. El kernel lo dice al arrancar y `describe iommu`
+  trae `units`.
+- **Núcleos con número de APIC de 255 para arriba**, que piden x2APIC.
+- **Un handler del agente que no vuelve** sigue colgando el núcleo: corre con privilegio y con las
+  interrupciones cerradas, y D27 ya lo dice.
+- **Un cliente que vuelve antes de los tres segundos** a un pedido que dejó por la mitad pierde ese
+  primer intento. El siguiente anda.

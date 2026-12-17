@@ -56,7 +56,7 @@ La pieza 4 es la que otros libros no tienen, porque lo que se aprende depurando 
 
 El libro cita el kernel constantemente, y el kernel se mueve. La convención es un código en línea con **ruta, línea y ancla**:
 
-    `kernel-core/src/platform.rs:69#pub trait Platform`
+    `kernel-core/src/platform.rs:70#pub trait Platform`
 
 La ruta es relativa a la raíz del repo. El número es informativo. **El ancla —lo que va después del `#`— es lo que manda**: un texto que tiene que seguir apareciendo en esa línea. Cuando el código se mueve, el número queda viejo pero el ancla sigue encontrando el lugar.
 

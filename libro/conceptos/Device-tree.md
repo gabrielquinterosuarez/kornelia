@@ -92,22 +92,22 @@ Un x86 no tiene nada de esto: `/sys/firmware/devicetree/` no existe. Y muchas m�
 | | |
 |---|---|
 | **Decisiones** | D24 (es formato de la máquina, no del arranque), D8 (el SMMU sale del árbol), D22/D23 (las dos arquitecturas siempre en verde, y verificado) |
-| **Dónde vive** | `kernel-core/src/fdt.rs:168#pub unsafe fn read`, `kernel-core/src/tables.rs:122#pub unsafe fn describe` |
+| **Dónde vive** | `kernel-core/src/fdt.rs:243#pub unsafe fn read`, `kernel-core/src/tables.rs:122#pub unsafe fn describe` |
 
 El parser es propio y chico, y saca del árbol exactamente lo mismo que `acpi.rs` saca de las tablas, en el mismo vocabulario normalizado: núcleos, controlador de [[Interrupcion|interrupciones]], puerto serie, ventana de PCIe, [[IOMMU]].
 
 - El número mágico se verifica antes de creerle a nada (`kernel-core/src/fdt.rs:43#const MAGIC`).
-- `#address-cells` y `#size-cells` **se leen del padre**, no se suponen (`kernel-core/src/fdt.rs:266#"#address-cells"`).
+- `#address-cells` y `#size-cells` **se leen del padre**, no se suponen (`kernel-core/src/fdt.rs:355#"#address-cells"`).
 - El controlador se reconoce por `compatible`, y **la versión importa**: `arm,gic-v3` no se programa igual que `arm,gic-400`.
-- El cable serie sale del nodo `arm,pl011` (`kernel-core/src/fdt.rs:371#"arm,pl011"`), así que el kernel deja de creerle a la dirección horneada también en una placa sin ACPI.
-- El número de una interrupción se calcula, no se copia: vienen de a tres celdas, y un número compartido (SPI) arranca en 32 porque los 32 de abajo se los reserva la arquitectura (`kernel-core/src/fdt.rs:419#unsafe fn spi_of`).
+- El cable serie sale del nodo `arm,pl011` (`kernel-core/src/fdt.rs:557#"arm,pl011"`), así que el kernel deja de creerle a la dirección horneada también en una placa sin ACPI.
+- El número de una interrupción se calcula, no se copia: vienen de a tres celdas, y un número compartido (SPI) arranca en 32 porque los 32 de abajo se los reserva la arquitectura (`kernel-core/src/fdt.rs:620#unsafe fn spi_of`).
 - Los nombres de los nodos que **no** se saben leer se informan igual, como se informan las firmas de ACPI: que exista algo que el kernel todavía no entiende es más útil que callarlo (P4).
 
 La elección entre los dos dialectos está escrita **en un solo lugar** (`kernel-core/src/tables.rs:122#pub unsafe fn describe`): si hay ACPI se usa ACPI, si no, device tree, y si no hay ninguno el kernel lo dice. Vive ahí y no en cada lugar que lo necesita porque la decisión se toma en dos momentos muy separados —al armar el mapa de memoria y al describir el hardware— y **tenerla escrita dos veces es tenerla escrita mal una vez**.
 
 ### Y se comprueba, que es lo que lo hace distinto de una intención
 
-El portón bootea aarch64 **una segunda vez, sin ACPI** (`scripts/run-aarch64.sh:42#acpi=off`): entonces el firmware pasa un device tree en su lugar. Y no se conforma con que arranque — le exige llegar hasta el IOMMU contra un [[Aparato|aparato]] que hace [[DMA]] de verdad (`scripts/check.sh:465#--no-acpi`).
+El portón bootea aarch64 **una segunda vez, sin ACPI** (`scripts/run-aarch64.sh:42#acpi=off`): entonces el firmware pasa un device tree en su lugar. Y no se conforma con que arranque — le exige llegar hasta el IOMMU contra un [[Aparato|aparato]] que hace [[DMA]] de verdad (`scripts/check.sh:533#--no-acpi`).
 
 Está elegido así a propósito: **el DMA es la prueba que usa todo lo que sale de la descripción junto** —los núcleos, el controlador de interrupciones, dónde se configura PCIe y dónde está el IOMMU—, y encima contra hardware. Si algo saliera mal del árbol, eso no cierra. Es D23 aplicado: una regla que no se comprueba es una intención.
 
@@ -121,7 +121,7 @@ Está elegido así a propósito: **el DMA es la prueba que usa todo lo que sale 
 | Anda en QEMU y falla en una placa real. | Se supusieron dos celdas de dirección y dos de tamaño en vez de leer `#address-cells` y `#size-cells` del padre. |
 | La máquina arranca muda en una placa sin ACPI. | No se leyó el nodo del [[UART]]: quedó la dirección horneada, que es de otra placa. |
 | El kernel no encuentra el controlador de interrupciones que sí está. | Se buscó una sola cadena `compatible`. GICv2 aparece como `arm,cortex-a15-gic` o `arm,gic-400`, y GICv3 como `arm,gic-v3`. |
-| Se encuentra un solo [[Bus|bus]] PCIe en la máquina que tiene 256. | La cuenta de buses se recortó a un byte **antes** de restarle uno, y 256 no entra: daba cero (`kernel-core/src/fdt.rs:390#clamp(1, 256)`). El síntoma aparece justo en la máquina más grande. |
+| Se encuentra un solo [[Bus|bus]] PCIe en la máquina que tiene 256. | La cuenta de buses se recortó a un byte **antes** de restarle uno, y 256 no entra: daba cero (`kernel-core/src/fdt.rs:588#clamp(1, 256)`). El síntoma aparece justo en la máquina más grande. |
 | El parser recorre memoria sin fin. | Un blob corrupto sin fichas de cierre. Por eso hay un tope de profundidad. |
 | En Linux, `/sys/firmware/devicetree/` no existe. | La máquina usa ACPI. No es un error: es el otro dialecto. |
 

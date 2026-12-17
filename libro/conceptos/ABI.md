@@ -121,11 +121,11 @@ Que la ABI interna **no** sea estable es una decisión, no un descuido: mantener
 |---|---|
 | **Decisiones** | D3 (nada específico de arquitectura horneado en el protocolo), D24 (la frontera son dos ejes: arquitectura **y** entorno de arranque), D18 (el blob), D27 (`supervised` y `raw`) |
 | **Principio** | **P4 — la máquina se describe a sí misma.** El agente no deduce la ABI: la pide. |
-| **Dónde vive** | `kernel-core/src/platform.rs:129#const ARGUMENTS: &'static [usize];`, `kernel-x86_64/src/exec.rs:365#pub const ARGUMENTS: &[usize] = &[2, 3]`, `kernel-aarch64/src/exec.rs:356#pub const ARGUMENTS: &[usize] = &[0, 1]` |
+| **Dónde vive** | `kernel-core/src/platform.rs:130#const ARGUMENTS: &'static [usize];`, `kernel-x86_64/src/exec.rs:392#pub const ARGUMENTS: &[usize] = &[2, 3]`, `kernel-aarch64/src/exec.rs:390#pub const ARGUMENTS: &[usize] = &[0, 1]` |
 
 Acá el problema es más agudo que en un sistema normal, porque el código que corre lo **compiló otra máquina**: el agente es un compilador externo (P3) que emite bytes y los sube. Cuando el kernel salta a esos bytes le tiene que pasar algo —al menos la dirección donde los cargó—, y ahí hay una ABI aunque nadie la haya nombrado.
 
-La respuesta del proyecto es la de siempre: **publicarla en vez de que se deduzca.** `describe {what:["exec"]}` devuelve el campo `arguments` con **los nombres de los registros de esta máquina**, en orden (`kernel-core/src/protocol.rs:811#for i in P::ARGUMENTS`). Son nombres y no índices porque un nombre es lo que el agente puede pedir (D3): el protocolo no dice `RCX` en ninguna parte de su definición, lo dice la máquina cuando se le pregunta.
+La respuesta del proyecto es la de siempre: **publicarla en vez de que se deduzca.** `describe {what:["exec"]}` devuelve el campo `arguments` con **los nombres de los registros de esta máquina**, en orden (`kernel-core/src/protocol.rs:918#for i in P::ARGUMENTS`). Son nombres y no índices porque un nombre es lo que el agente puede pedir (D3): el protocolo no dice `RCX` en ninguna parte de su definición, lo dice la máquina cuando se le pregunta.
 
 Y mirá los dos valores de la tabla de arriba: `&[2, 3]` en x86_64 y `&[0, 1]` en aarch64. Son índices sobre la lista `REGISTERS` que cada arquitectura publica, y **en x86_64 no son los dos primeros**. Ese `2, 3` es el bug fosilizado: apunta a `rcx` y `rdx` porque el target es UEFI. Si el kernel hubiera hecho la deducción "estamos en x86_64, entonces RDI/RSI", ese constante diría `&[5, 4]` y todo se rompería en silencio.
 
@@ -133,8 +133,8 @@ Y mirá los dos valores de la tabla de arriba: `&[2, 3]` en x86_64 y `&[0, 1]` e
 
 El blob (D18) es código del agente compilado para **bare-metal**, no para UEFI, y tiene que llamar a un kernel compilado para UEFI. O sea: dos ABI distintas tocándose. El proyecto lo resuelve nombrando la convención a mano, y el comentario del código dice justo lo de esta nota:
 
-- La entrada del blob en x86_64 declara `extern "win64"` y no `extern "C"` (`blob/src/main.rs:90#pub extern "win64" fn blob_entry`), porque el kernel le deja la dirección de carga en `rcx`; un `extern "C"` de bare-metal la buscaría en `rdi` y leería basura.
-- En aarch64 no hace falta nada de eso: hay **una sola** ABI de C y los argumentos ya van en `X0`–`X7` (`blob/src/main.rs:98#pub extern "C" fn blob_entry`). Todo este párrafo es un problema de x86_64.
+- La entrada del blob en x86_64 declara `extern "win64"` y no `extern "C"` (`blob/src/main.rs:80#pub extern "win64" fn blob_entry`), porque el kernel le deja la dirección de carga en `rcx`; un `extern "C"` de bare-metal la buscaría en `rdi` y leería basura.
+- En aarch64 no hace falta nada de eso: hay **una sola** ABI de C y los argumentos ya van en `X0`–`X7` (`blob/src/main.rs:88#pub extern "C" fn blob_entry`). Todo este párrafo es un problema de x86_64.
 - Y al pedirle un verbo al kernel por la ventanilla, los cuatro argumentos se ponen en registros **a mano**, con `asm!`, en vez de dejar que el compilador los acomode (`blob/src/gate.rs:30#pub unsafe fn service`). No es paranoia: es que el compilador del blob acomoda según *su* target, y el que va a leerlos es de otro.
 
 #### Qué se quitó

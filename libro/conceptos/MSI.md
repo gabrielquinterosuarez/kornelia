@@ -80,9 +80,9 @@ Fijate en `/proc/interrupts`: las filas con nombre `nvme0q1`, `nvme0q2`… son *
 | **Decisiones** | D9 (el handler lo escribe el agente), D8 (el IOMMU hace cumplir lo declarado) |
 | **Principios** | P4 (la máquina se describe), P6 |
 | **El verbo** | `irq.install {msi: true}` |
-| **Dónde vive** | `kernel-x86_64/src/irq.rs:733#const MSI_BASE: u64 = 0xFEE0_0000`, `kernel-aarch64/src/irq.rs:432#pub unsafe fn install_msi` |
+| **Dónde vive** | `kernel-x86_64/src/irq.rs:765#const MSI_BASE: u64 = 0xFEE0_0000`, `kernel-aarch64/src/irq.rs:484#pub unsafe fn install_msi` |
 
-**Con `msi`, el número lo elige el kernel.** Es la única excepción a que el agente diga qué quiere, y tiene una razón: el número es un recurso de la máquina y el agente no tiene cómo saber cuál está libre (`kernel-core/src/protocol.rs:2138#let by_write = a.msi.unwrap_or(false)`). Como la ranura se reserva **antes** de saber el número, hay que corregirla apenas la arquitectura lo devuelve — si no, el reparto no encontraría nunca ese handler (`kernel-core/src/protocol.rs:2175#handlers::set_interrupt(slot, interrupt)`).
+**Con `msi`, el número lo elige el kernel.** Es la única excepción a que el agente diga qué quiere, y tiene una razón: el número es un recurso de la máquina y el agente no tiene cómo saber cuál está libre (`kernel-core/src/protocol.rs:2373#let by_write = a.msi.unwrap_or(false)`). Como la ranura se reserva **antes** de saber el número, hay que corregirla apenas la arquitectura lo devuelve — si no, el reparto no encontraría nunca ese handler (`kernel-core/src/protocol.rs:2421#handlers::set_interrupt(slot, interrupt)`).
 
 Y la respuesta trae **la escritura que la dispara**, ahí mismo. No es un lujo: con MSI eso es exactamente lo que el agente necesita **para configurar su aparato** (la dirección y el dato que le va a poner en su registro de MSI). Mandarlo a buscarlo a `describe` sería un viaje de ida y vuelta por un dato que ese mismo pedido acaba de decidir.
 
@@ -91,7 +91,7 @@ Lo que **no** está es INTx, y no es olvido: es el punto 3 de más arriba. Saber
 ## Cómo se ve roto
 
 > [!danger] El bug caro: el pulso que se perdía
-> El aparato escribía. El IOMMU dejaba pasar la escritura. Y la interrupción **no llegaba nunca**. La causa: por omisión el GIC trata las interrupciones de aparato como sensibles a **nivel**, y el frame GICv2m no sostiene la línea — la sube y la baja. El pulso se perdía si nadie lo tomaba en ese instante. Hay que configurarla por flanco escribiendo dos bits en `GICD_ICFGR` (`kernel-aarch64/src/irq.rs:410#const GICD_ICFGR: u64 = 0xC00`), el de arriba en uno: `kernel-aarch64/src/irq.rs:466#let cfg = GICD_ICFGR`. **Cómo se encontró:** separando las dos mitades. Hacer sonar la interrupción **a mano**, con la escritura que el kernel publica y sin aparato de por medio. Una de las dos mitades anda, y ya sabés cuál. Es la técnica general para "A hace X y B no se entera".
+> El aparato escribía. El IOMMU dejaba pasar la escritura. Y la interrupción **no llegaba nunca**. La causa: por omisión el GIC trata las interrupciones de aparato como sensibles a **nivel**, y el frame GICv2m no sostiene la línea — la sube y la baja. El pulso se perdía si nadie lo tomaba en ese instante. Hay que configurarla por flanco escribiendo dos bits en `GICD_ICFGR` (`kernel-aarch64/src/irq.rs:460#const GICD_ICFGR: u64 = 0xC00`), el de arriba en uno: `kernel-aarch64/src/irq.rs:526#let cfg = GICD_ICFGR`. **Cómo se encontró:** separando las dos mitades. Hacer sonar la interrupción **a mano**, con la escritura que el kernel publica y sin aparato de por medio. Una de las dos mitades anda, y ya sabés cuál. Es la técnica general para "A hace X y B no se entera".
 
 | Síntoma | Causa |
 |---|---|

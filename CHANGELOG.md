@@ -43,6 +43,14 @@ No es el kernel (D4): usa sólo los once verbos.
 - Se puede **cancelar desde el cable** en los primeros dos segundos, que es lo
   que hace que un blob roto no deje la máquina inútil en cada arranque.
 
+### Antes de mostrarlo
+
+- **Se auditó todo el código** y se arregló lo que salió: sesenta cosas, en
+  [`docs/AUDITORIA.md`](docs/AUDITORIA.md). Once dejaban la máquina muda, algunas desde
+  código sin privilegio.
+- Arranca con **más de 4 GiB de RAM**, desde **EL2**, y con un IOMMU de **tres
+  niveles** — que es lo que tenía a CI en rojo desde el principio.
+
 ### Sobre la estabilidad
 
 **Nada de esto es estable todavía.** La superficie de once verbos es lo más

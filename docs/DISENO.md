@@ -139,7 +139,7 @@ Lo que sí existe:
 
 | Pieza | Estado |
 |---|---|
-| Arranque UEFI en x86_64 y aarch64 | Andando. ~105 KB por kernel. |
+| Arranque UEFI en x86_64 y aarch64 | Andando. ~150 KB por kernel. |
 | Cordón umbilical (UART) — **entrada y salida** | 16550 por puertos de E/S en x86, PL011 por MMIO en ARM. La lectura no bloquea (D17: hay que poder escuchar dos canales). |
 | `ExitBootServices` (D25) | Andando. El kernel toma la máquina en el arranque, con reintento si el mapa se movió. |
 | **Mapa de memoria físico real** | Andando en las dos arquitecturas. Se captura de UEFI y se normaliza al vocabulario de `kernel-core` (D24), incluida la **cacheabilidad que informa el firmware** región por región, que el mapeo prefiere a deducirla de la clase. |
@@ -203,6 +203,11 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
    primera escritura se pierde y no habría con qué contarlo, así que la última línea que sale
    por el cable viejo tiene que decir a dónde se fue. Y no se muda a cualquier lado — una
    dirección fuera de lo que el identity map alcanza se rechaza diciéndolo.
+
+   **Corregido el 2026-12-16: ya no hay dirección horneada.** La de la máquina de prueba, en otra
+   placa, es otra cosa, y la primera letra del arranque ya la escribía. Ahora se lee la tabla antes
+   de decir nada —el arranque ya la leía antes de hablar, para sumar PCIe al mapa— y si la máquina no
+   informa un puerto que el kernel sepa manejar, ese cable no existe y queda la pantalla.
 
    **Lo que esto no comprueba, y conviene saberlo:** en QEMU `virt` las dos direcciones
    coinciden, así que el camino de "mudarse a otra distinta" no se ejercita. Lo que sí queda
@@ -567,6 +572,23 @@ con lo que se le pidió a QEMU en las dos arquitecturas.
    handler desvía el regreso al punto de recuperación y el fault vuelve al agente por CBOR.
    Fuera de un `exec`, un fault sigue siendo un bug del kernel y detiene el núcleo, que es lo
    correcto: ahí no hay a quién devolvérselo.
+
+18. **~~El código nunca se había revisado entero.~~ RESUELTO.** El 2026-12-16 se auditó todo, con las
+   mismas preguntas en cada archivo, y salieron sesenta cosas: en `docs/AUDITORIA.md` están todas,
+   con cuáles se comprobaron y cuáles quedaron escritas sin poder probarse. Las que tocan una
+   decisión de este documento:
+
+   - **D17** decía que el cable nunca se abandona, y medio pedido por el buzón lo dejaba mudo. Cada
+     canal tiene ahora su propio buffer, y una respuesta que no entra en el buzón se dice por el
+     buzón, en vez de salir por el cable donde nadie la pidió.
+   - **D14** decía que el agente se puede ir y volver, y si se iba a mitad de un pedido el cable no
+     contestaba más. Un pedido que se calla tres segundos se descarta, y `describe cable` los cuenta.
+     El plazo es del kernel y no del agente porque el que tendría que declararlo es el que se fue.
+   - **D27 y D29** decían que sin privilegio no se puede colgar la máquina, y se podía: cambiando un
+     registro de segmento, prendiendo el paso a paso, o con un plazo de cero milisegundos.
+   - **D8** decía que sin declarar nada ningún aparato llega a la memoria. Era cierto para los que
+     pasan por el primer IOMMU. En x86_64 se prenden todos; en ARM se prende uno y se dice.
+   - **P5** decía que los faults son datos. El de un handler del agente detenía la máquina.
 
 ---
 

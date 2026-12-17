@@ -103,21 +103,23 @@ Del lado de ARM, el asignador de ASIDs vive en `arch/arm64/mm/context.c` y las m
 | | |
 |---|---|
 | **Decisiones** | D12 (identity map, bloques de 1 GiB), D27 (el bit de usuario por bloque) |
-| **Dónde vive** | `kernel-x86_64/src/paging.rs:97#Recargar CR3 tira todo el TLB` y `kernel-aarch64/src/paging.rs:122#tlbi vmalle1is` |
+| **Dónde vive** | `kernel-x86_64/src/paging.rs:103#Recargar CR3 tira todo el TLB` y `kernel-aarch64/src/paging.rs:128#tlbi vmalle1is` |
 
 Casi todo lo que hace complicado al TLB **no aparece acá**, y por razones que se pueden nombrar:
 
-- **No hay ASID ni PCID**, porque no hay procesos (D13) ni cambios de contexto: hay una sola tabla y no se cambia nunca. El ASID igual existe en el silicio, y se nota en un detalle: al releer `TTBR0_EL1` para confirmar el `install` hay que enmascarar los bits de arriba, que llevan el ASID y no dirección (`kernel-aarch64/src/paging.rs:199#TTBR0_EL1 llevan el ASID, no direccion.`).
+- **No hay ASID ni PCID**, porque no hay procesos (D13) ni cambios de contexto: hay una sola tabla y no se cambia nunca. El ASID igual existe en el silicio, y se nota en un detalle: al releer `TTBR0_EL1` para confirmar el `install` hay que enmascarar los bits de arriba, que llevan el ASID y no dirección (`kernel-aarch64/src/paging.rs:152#TTBR0_EL1 llevan el ASID, no direccion.`).
 - **La presión sobre el TLB queda en casi nada**, porque el identity map se hace con bloques de 1 GiB: una entrada cubre un gigabyte entero (D12).
-- **No hay shootdown por IPI.** No hace falta invalidar en otros núcleos por un cambio de espacio de direcciones, porque no hay tal cambio.
+- **No hay *shootdown* por cambio de espacio de direcciones**, porque no hay tal cambio. Por cambio de **permisos** sí, y se ve en el punto 2.
 
 Pero el TLB **igual hay que mantenerlo a mano**, en dos lugares exactos:
 
-1. **Al extender el identity map en caliente.** Cuando el agente reclama un rango que cae más arriba de lo que las tablas cubren, el kernel lo mapea y reintenta (P1). Antes de eso la traducción guardada dice "acá no hay nada", así que hay que tirarla: en x86 recargando `CR3` —más de lo necesario, pero pasa una vez por [[Aparato|aparato]]—, y en aarch64 con la secuencia entera de cuatro instrucciones (`kernel-aarch64/src/paging.rs:121#dsb ishst`). El comentario del código dice explícitamente que **las barreras no son adorno**.
-2. **Al prender o apagar el bit de usuario de un bloque.** D27 hace que `mem.claim` marque los bloques del agente como alcanzables sin privilegio. Eso es un cambio de **permiso**, y el permiso viaja adentro de la entrada del TLB, así que también hay que invalidar (`kernel-x86_64/src/paging.rs:310#Lo que el CPU se acuerde de antes ya no vale`, `kernel-aarch64/src/paging.rs:336#Lo que el CPU se acuerde de antes ya no vale.`). Que este caso exista es la mejor demostración de que el TLB no cachea direcciones: cachea entradas.
+1. **Al extender el identity map en caliente.** Cuando el agente reclama un rango que cae más arriba de lo que las tablas cubren, el kernel lo mapea y reintenta (P1). Antes de eso la traducción guardada dice "acá no hay nada", así que hay que tirarla: en x86 recargando `CR3` —más de lo necesario, pero pasa una vez por [[Aparato|aparato]]—, y en aarch64 con la secuencia entera de cuatro instrucciones (`kernel-aarch64/src/paging.rs:127#dsb ishst`). El comentario del código dice explícitamente que **las barreras no son adorno**.
+2. **Al prender o apagar el bit de usuario de un bloque.** D27 hace que `mem.claim` marque los bloques del agente como alcanzables sin privilegio. Eso es un cambio de **permiso**, y el permiso viaja adentro de la entrada del TLB, así que también hay que invalidar (`kernel-x86_64/src/paging.rs:384#Lo que el CPU se acuerde de antes ya no vale`, `kernel-aarch64/src/paging.rs:447#Lo que se acuerden de antes ya no vale, **en todos los nucleos**`). Que este caso exista es la mejor demostración de que el TLB no cachea direcciones: cachea entradas.
 
-> [!question] Duda para anotar si te queda picando
-> Las dos invalidaciones de aarch64 no son la misma instrucción: la de `map_device` es `tlbi vmalle1is` (llega a todos los núcleos) y la de los permisos de D27 es `tlbi vmalle1` (local al que la ejecuta). Con núcleos reclamados corriendo código del agente, ¿alcanza la local? Es exactamente la clase de pregunta que va a `dudas/`.
+> [!success] Una duda que resultó ser un bug
+> Este capítulo se preguntaba si la invalidación de los permisos, que en aarch64 era `tlbi vmalle1` —local al núcleo que la ejecuta—, alcanzaba habiendo otros núcleos corriendo código del agente. **No alcanzaba.** Un núcleo que había corrido sin privilegio sobre un reclamo se acordaba del permiso después de que ese reclamo se soltara, y seguía llegando a memoria que ya era de otro.
+>
+> En aarch64 se arregló con dos letras: `tlbi vmalle1is`. En x86 no hay una instrucción así, y la respuesta tiene dos partes: cada núcleo reclamado olvida todo al empezar un trabajo, y al que está corriendo uno se le manda un aviso (`kernel-x86_64/src/main.rs:116#Los otros nucleos se acuerdan del permiso viejo hasta que se les`). Eso último **es** un *shootdown*.
 
 ## Cómo se ve roto
 

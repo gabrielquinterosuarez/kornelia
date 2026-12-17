@@ -88,13 +88,13 @@ Las tres piezas que importan:
 |---|---|
 | **Decisiones** | D4 (el driver lo escribe el agente), D8 (IOMMU encendido y vacío) |
 | **El verbo** | `dma.allow {device, handle}` — un aparato y un reclamo, nada más |
-| **Dónde vive** | `kernel-core/src/protocol.rs:1817#fn dma_allow`, la tabla en `kernel-core/src/dma.rs:16#pub const MAX` |
+| **Dónde vive** | `kernel-core/src/protocol.rs:2006#fn dma_allow`, la tabla en `kernel-core/src/dma.rs:23#pub const MAX` |
 
 No hay API de DMA, porque no hay drivers en el kernel (D4). El agente reclama la memoria que quiere con `mem.claim` —él elige la dirección, no hay asignador ([[Falsos-amigos#10]])— y después **declara** que tal aparato puede tocar ese reclamo.
 
 Dos cosas del verbo que son decisiones y no detalles:
 
-- **`device` es el número con el que lo nombra el bus**, no un handle que reparta el kernel: bus, dispositivo y función juntos, que es lo que el silicio ve llegar en cada pedido de DMA (`kernel-core/src/dma.rs:22#pub device: u32`). El kernel no inventa nombres para las cosas que ya tienen uno (P4).
+- **`device` es el número con el que lo nombra el bus**, no un handle que reparta el kernel: bus, dispositivo y función juntos, que es lo que el silicio ve llegar en cada pedido de DMA (`kernel-core/src/dma.rs:29#pub device: u32`). El kernel no inventa nombres para las cosas que ya tienen uno (P4).
 - **Es el único verbo cuyo efecto no se ve desde el procesador.** Lo que cambia es lo que alcanza el **aparato**. Y no es un guardarraíl: el kernel no elige nada, hace cumplir lo que el agente declaró (P6).
 
 El permiso queda **anotado** para poder sacarlo en `release`. Un reclamo devuelto que un aparato sigue alcanzando es justo el agujero silencioso que el IOMMU viene a cerrar: el próximo reclamo cae ahí mismo y el aparato de antes le sigue escribiendo.

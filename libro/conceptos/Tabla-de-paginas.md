@@ -88,16 +88,16 @@ echo 4 | sudo tee /proc/self/clear_refs   # borra el soft-dirty y volvés a mira
 | | |
 |---|---|
 | **Decisiones** | D12 (identity map con páginas de 1 GiB), D27 (el bit de usuario, bloque por bloque) |
-| **Dónde vive** | `kernel-x86_64/src/paging.rs:5#Cuatro niveles de tablas` y `kernel-aarch64/src/paging.rs:54#const IS_TABLE: u64 = 0b11;`; el plan común en `kernel-core/src/paging.rs:30#pub const GIB: u64 = 1 << 30;` |
+| **Dónde vive** | `kernel-x86_64/src/paging.rs:5#Cuatro niveles de tablas` y `kernel-aarch64/src/paging.rs:57#const IS_TABLE: u64 = 0b11;`; el plan común en `kernel-core/src/paging.rs:30#pub const GIB: u64 = 1 << 30;` |
 
 Las tablas son **arreglos estáticos dentro de la imagen del kernel**. No es prolijidad: un estático cae en memoria que [[UEFI]] cargó como `LoaderData` y el mapa informa como `Kernel`, y esa clase no se entrega nunca. Si vivieran en memoria libre, `mem.claim` se las podría dar al agente — y eso no falla donde se escribe, falla en la próxima traducción, en cualquier parte.
 
 Cuatro cosas concretas:
 
-1. **El árbol es enano.** Una raíz, hasta ocho tablas de segundo nivel (4 TiB de alcance) y hasta cuatro de bloques. Con entradas de 1 GiB (`kernel-x86_64/src/paging.rs:57#const HUGE: u64 = 1 << 7;`), mapear toda la RAM son unas pocas entradas.
-2. **Se parte solo donde hace falta.** Un gigabyte se baja a bloques de 2 MiB únicamente si tiene kernel o memoria libre adentro (`kernel-core/src/paging.rs:206#pub fn needs_split`), que en la práctica son uno o dos. Lo demás queda en una sola entrada.
-3. **El permiso efectivo es el AND de todos los niveles.** Por eso la raíz y el nivel de arriba llevan el bit de usuario **prendido** aunque casi nada de abajo sea del agente: si estuviera apagado ahí, lo que digan los bloques no importaría (`kernel-x86_64/src/paging.rs:262#const USER: u64 = 1 << 2;`, `kernel-aarch64/src/paging.rs:289#const AP_USER: u64 = 0b01 << 6;`). Quien decide es cada bloque, uno por uno, cuando el agente reclama memoria pidiéndolo (D27, P6).
-4. **En aarch64 hay que configurar `MAIR_EL1` antes que nada.** El descriptor solo lleva el índice: si el registro no dice qué significa la ranura 1, "memoria de [[Aparato|dispositivo]]" no quiere decir nada (`kernel-aarch64/src/paging.rs:70#const MAIR: u64 = 0x0000_0000_0000_04FF;`).
+1. **El árbol es enano.** Una raíz, hasta ocho tablas de segundo nivel (4 TiB de alcance) y hasta cuatro de bloques. Con entradas de 1 GiB (`kernel-x86_64/src/paging.rs:63#const HUGE: u64 = 1 << 7;`), mapear toda la RAM son unas pocas entradas.
+2. **Se parte solo donde hace falta.** Un gigabyte se baja a bloques de 2 MiB únicamente si tiene kernel o memoria libre adentro (`kernel-core/src/paging.rs:192#pub fn needs_split`), que en la práctica son uno o dos. Lo demás queda en una sola entrada.
+3. **El permiso efectivo es el AND de todos los niveles.** Por eso la raíz y el nivel de arriba llevan el bit de usuario **prendido** aunque casi nada de abajo sea del agente: si estuviera apagado ahí, lo que digan los bloques no importaría (`kernel-x86_64/src/paging.rs:334#const USER: u64 = 1 << 2;`, `kernel-aarch64/src/paging.rs:398#const AP_USER: u64 = 0b01 << 6;`). Quien decide es cada bloque, uno por uno, cuando el agente reclama memoria pidiéndolo (D27, P6).
+4. **En aarch64 hay que configurar `MAIR_EL1` antes que nada.** El descriptor solo lleva el índice: si el registro no dice qué significa la ranura 1, "memoria de [[Aparato|dispositivo]]" no quiere decir nada (`kernel-aarch64/src/paging.rs:81#const MAIR: u64 = 0x0000_0000_0000_04FF;`).
 
 **Qué se quitó.** No hay una tabla por espacio, porque hay un solo [[Espacio-de-direcciones|espacio]] (D12, D13). **Los bits A y D no los mira nadie**: existen, el hardware los prende, y el kernel no los lee nunca porque no hay reemplazo de páginas ni disco a dónde escribir (ver [[Memoria-virtual]]). Y no hay asignador de tablas: son estáticas con techo, y si el mapa no entra el kernel **avisa** en vez de mapear a medias.
 

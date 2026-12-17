@@ -29,6 +29,7 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 | Interrupciones | `irq.rs` de cada arquitectura + `kernel-core/src/handlers.rs`. |
 | IOMMU | `kernel-x86_64/src/iommu.rs` (VT-d) y `kernel-aarch64/src/smmu.rs` (SMMUv3). Hacen lo mismo y no se parecen en nada: empezar por el de x86, que es el más simple. |
 | El segundo canal | `kernel-core/src/channel.rs`. |
+| Devolver memoria | `kernel-core/src/protocol.rs::give_back`: el único camino, y donde se revoca **todo** lo que se repartió. Si un verbo le entrega algo nuevo al kernel, se devuelve ahí. |
 | La pantalla (D5) | `kernel-core/src/screen.rs` (dibujar) + `boot-uefi/src/lib.rs::find_screen` (dónde está) + `kernel-core/src/font.rs`, que **se genera** con `./scripts/make-font.py`. |
 | El reloj | `clock` en el `main.rs` de cada arquitectura. En x86 incluye la calibración contra el contador de ACPI. |
 | Lo que va adentro del blob | `blob/src/main.rs` (qué hace) + `blob/src/nvme.rs` (el driver de disco) + `blob/src/kernel.rs` (cómo le pide verbos) + `blob/src/gate.rs` (las dos puertas) + `blob/blob.ld` (cómo se arma). Se compila con `./scripts/build-blob.sh <arch>`. |
@@ -39,7 +40,7 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 
 ## El portón
 
-`./scripts/check.sh` es todo lo que CI corre. Nueve pasos, en orden:
+`./scripts/check.sh` es todo lo que CI corre. Diez pasos, en orden:
 
 1. **Frontera** (`check-boundary.sh`) — que los crates portables no filtren arquitectura.
 2. **Idioma** (`check-language.py`) — identificadores en inglés. Es una lista de
@@ -56,6 +57,8 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 9. **Y aarch64 arranca una vez más sin ACPI**, para que se describa por device
    tree. Ahí se le exige el IOMMU contra un aparato de verdad, que es la prueba
    que usa todo lo que sale de la descripción junto.
+10. **Y máquinas distintas de las de siempre**: con 8 GiB, con un IOMMU de tres niveles, en EL2 y con
+   un GICv3. El kernel andaba en las dos de siempre y no en ninguna de estas.
 
 El paso 6 es el que atrapa lo que importa: que compile no prueba nada. Cada
 prueba del cliente está escrita para **no poder pasar por accidente** — si el
@@ -88,6 +91,9 @@ El patrón que sigue todo el proyecto: **la prueba no le cree al kernel.**
   "bloqueado" y "nunca pasó nada" se ven iguales desde afuera.
 
 Si una prueba solo comprueba lo que el kernel dice de sí mismo, no prueba nada.
+
+Lo que dijo cada máquina queda entero en `target/porton/`, y si CI falla lo sube. Cuando algo deja muda
+a la máquina, el caso se suma a `test_hostile` en `client.py`: ahí vive todo lo que alguna vez lo hizo.
 
 ## Qué se puede romper sin darse cuenta
 

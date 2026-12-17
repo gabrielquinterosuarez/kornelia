@@ -103,7 +103,7 @@ perf stat -e cycles,instructions,cache-misses,LLC-load-misses,dTLB-load-misses .
 | | |
 |---|---|
 | **Decisiones** | D12 (identity map, bloques de 1 GiB), D5 (el [[UART]] es el cordón, no el transporte), D18 (el blob) |
-| **Dónde vive** | `kernel-x86_64/src/irq.rs:533#sti; hlt; cli` y `kernel-aarch64/src/irq.rs:209#Duerme hasta que suene algun timbre.` |
+| **Dónde vive** | `kernel-x86_64/src/irq.rs:519#sti; hlt; cli` y `kernel-aarch64/src/irq.rs:250#Duerme hasta que suene algun timbre.` |
 
 Escalón por escalón, qué hay y qué no:
 
@@ -112,7 +112,7 @@ Escalón por escalón, qué hay y qué no:
 | Registros | Los publica `describe`: la máquina informa **cuáles se pueden poner**, sin nombres horneados (P4, regla 3). Ver [[Registro]]. |
 | Cachés | Un atributo por bloque de 1 GiB, con dos valores: normal o dispositivo (D12). Ver [[Cache]]. |
 | RAM | Identity map de toda la RAM, y `mem.claim` para llevarse un pedazo. No hay asignador. |
-| NVMe | **El kernel no tiene [[Driver|driver]]** (D4). El que hay está escrito con los once verbos, del lado del cliente: `scripts/client.py:2029#Le habla a un controlador NVMe`. Ver [[NVMe]]. |
+| NVMe | **El kernel no tiene [[Driver|driver]]** (D4). El que hay está escrito con los once verbos, del lado del cliente: `scripts/client.py:2500#Le habla a un controlador NVMe`. Ver [[NVMe]]. |
 | Disco / swap | No hay, y por eso no hay demand paging: no existe el escalón de abajo al que ir a buscar una página. |
 | Red | **El kernel tampoco tiene driver** (D4), y ahora hay uno del agente: `scripts/client.py`, clase `E1000`. Encima de él corre el transporte rápido de D5 — un bucle de código máquina del agente en un núcleo propio, que mueve bytes entre la placa y el buzón de `listen`. Ver [[Driver]]. |
 

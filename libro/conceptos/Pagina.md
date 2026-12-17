@@ -81,22 +81,22 @@ El segundo es el que da sorpresas: la promoción cuesta compactar, y compactar f
 | | |
 |---|---|
 | **Decisiones** | D12 (identity map con páginas de 1 GiB), D27 (el permiso, y su redondeo) |
-| **Dónde vive** | `kernel-core/src/paging.rs:30#pub const GIB: u64 = 1 << 30;` y `kernel-core/src/paging.rs:184#pub const BLOCK: u64 = 2 << 20;` |
+| **Dónde vive** | `kernel-core/src/paging.rs:30#pub const GIB: u64 = 1 << 30;` y `kernel-core/src/paging.rs:180#pub const BLOCK: u64 = 2 << 20;` |
 
-**El grano por omisión es 1 GiB, no 4 KiB.** Mapear toda la RAM son unas pocas entradas y la presión sobre el TLB queda en casi nada. Un gigabyte se baja a bloques de 2 MiB solo cuando tiene kernel o memoria libre adentro, que en la práctica son uno o dos (`kernel-core/src/paging.rs:177#El grano fino`).
+**El grano por omisión es 1 GiB, no 4 KiB.** Mapear toda la RAM son unas pocas entradas y la presión sobre el TLB queda en casi nada. Un gigabyte se baja a bloques de 2 MiB solo cuando tiene kernel o memoria libre adentro, que en la práctica son uno o dos (`kernel-core/src/paging.rs:173#El grano fino`).
 
 **Por qué 2 MiB y no 4 KiB para el grano fino:** partir un gigabyte en páginas de 4 KiB serían 512 tablas. Y la contra está escrita y se informa: memoria del agente que caiga en el mismo bloque de 2 MiB que el kernel queda también fuera de su alcance.
 
-**El redondeo se ve en el protocolo.** Un `mem.claim` que pide `user: true` —memoria alcanzable sin privilegio, D27— **redondea el tamaño y la alineación al bloque**, porque el permiso no se puede decir más fino que eso (`kernel-core/src/claims.rs:157#pub fn claim`). Pedís 100 bytes y te devuelve 2 MiB. Eso es fragmentación interna con nombre y apellido, elegida a propósito — y el kernel **informa lo que quedó de verdad** en vez de contestar lo que le pediste (P4).
+**El redondeo se ve en el protocolo.** Un `mem.claim` que pide `user: true` —memoria alcanzable sin privilegio, D27— **redondea el tamaño y la alineación al bloque**, porque el permiso no se puede decir más fino que eso (`kernel-core/src/claims.rs:177#pub fn claim`). Pedís 100 bytes y te devuelve 2 MiB. Eso es fragmentación interna con nombre y apellido, elegida a propósito — y el kernel **informa lo que quedó de verdad** en vez de contestar lo que le pediste (P4).
 
-**No se da por sentado que la máquina tenga páginas de 1 GiB.** Se pregunta, y si faltan el kernel avisa en vez de armar las tablas igual: el bit que dice "soy una página" se interpretaría como parte de una dirección y el salto sería a la nada (`kernel-x86_64/src/paging.rs:245#fn has_1gib_pages`). En aarch64 el grano se elige en `TCR_EL1` y se elige 4 KiB (`kernel-aarch64/src/paging.rs:223#TG0: grano de 4 KiB`), que es lo que hace que un bloque de nivel 1 sean 1 GiB justos.
+**No se da por sentado que la máquina tenga páginas de 1 GiB.** Se pregunta, y si faltan el kernel avisa en vez de armar las tablas igual: el bit que dice "soy una página" se interpretaría como parte de una dirección y el salto sería a la nada (`kernel-x86_64/src/paging.rs:317#fn has_1gib_pages`). En aarch64 el grano se elige en `TCR_EL1` y se elige 4 KiB (`kernel-aarch64/src/paging.rs:325#TG0: grano de 4 KiB`), que es lo que hace que un bloque de nivel 1 sean 1 GiB justos.
 
 **Qué se quitó:** no hay páginas grandes *opcionales*, porque no hay chicas — no hay demand paging, no hay promoción, no hay `khugepaged`. El tamaño de página no es una perilla que el agente gire: es una consecuencia de D12.
 
 ## Cómo se ve roto
 
 > [!danger] Una alineación mayor que la página es una promesa que el cargador no cumple
-> `#[repr(align(8192))]` deja el símbolo alineado **adentro de la imagen**, pero [[UEFI]] carga la imagen en una dirección alineada a 4 KiB, y ahí una alineación de 8 KiB se pierde. Lo caro no es que la estructura quede desalineada: es que **el compilador le cree al `align`** y, dando por cierto que los bits de abajo son cero, simplifique las máscaras con las que se arma la dirección. El síntoma fue un SMMU leyendo ceros una página más abajo de donde habíamos escrito, que no se parece en nada a la causa. La salida es pedir el doble de lugar y alinear **a mano en runtime**, para que la dirección sea un dato y no una suposición: `kernel-aarch64/src/smmu.rs:152#struct StreamL1` y `kernel-aarch64/src/smmu.rs:158#static mut STRTAB`. Ver [[Pagina]].
+> `#[repr(align(8192))]` deja el símbolo alineado **adentro de la imagen**, pero [[UEFI]] carga la imagen en una dirección alineada a 4 KiB, y ahí una alineación de 8 KiB se pierde. Lo caro no es que la estructura quede desalineada: es que **el compilador le cree al `align`** y, dando por cierto que los bits de abajo son cero, simplifique las máscaras con las que se arma la dirección. El síntoma fue un SMMU leyendo ceros una página más abajo de donde habíamos escrito, que no se parece en nada a la causa. La salida es pedir el doble de lugar y alinear **a mano en runtime**, para que la dirección sea un dato y no una suposición: `kernel-aarch64/src/smmu.rs:178#struct StreamL1` y `kernel-aarch64/src/smmu.rs:184#static mut STRTAB`. Ver [[Pagina]].
 
 | Síntoma | Causa |
 |---|---|
