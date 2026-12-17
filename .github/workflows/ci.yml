@@ -13,7 +13,7 @@ jobs:
   porton:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Targets bare-metal
         run: rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
@@ -33,7 +33,7 @@ jobs:
       # causa apenas vencen los registros, y ya paso.
       - name: Guardar lo que dijeron las maquinas
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: porton
           path: target/porton/
