@@ -36,12 +36,21 @@
 //!   EVENTQ_BASE -> anillo de eventos    (lo que el silicio nego, anotado)
 //! ```
 //!
+//! # Puede haber varios
+//!
+//! Una maquina grande trae uno por raiz de bus, y **cada uno nombra a los aparatos a
+//! su manera**: el mismo numero es uno en este y otro en aquel. Asi que de cada
+//! aparato hay que saber dos cosas, cual de todos le toca y con que numero lo ve
+//! llegar, y las dos las dice la maquina (`acpi::route`). Con cada uno va todo lo
+//! suyo: su tabla, sus anillos, y su forma, porque tampoco tienen por que ser
+//! iguales.
+//!
 //! La tabla de streams va en dos niveles por la misma razon por la que el VT-d
 //! arma una tabla de contexto por bus: en una sola pieza habria que reservar
 //! 64 bytes por cada aparato que la maquina pueda nombrar —megabytes— para una
 //! maquina que suele tener tres.
 
-use kernel_core::acpi::Iommu;
+use kernel_core::acpi::{self, Hardware, Iommu, Route};
 use kernel_core::memory::Kind;
 
 // --- Registros, como desplazamiento desde la base --------------------------
@@ -95,13 +104,12 @@ const CMD_SYNC: u64 = 0x46;
 /// valores que el silicio acepta para partir el numero de aparato.
 const SPLIT: u32 = 6;
 
-/// Hasta cuantos bits de numero de aparato se cubren. En PCIe el numero tiene
-/// 16 bits y no puede tener mas, asi que esto **cubre el bus entero**: no es un
-/// tope nuestro disfrazado de tope del bus (P1).
-const MAX_SID_BITS: u32 = 16;
-
-/// La tabla de nivel 1: un descriptor de 8 bytes por cada grupo de 64 aparatos.
-const L1_ENTRIES: usize = 1 << (MAX_SID_BITS - SPLIT);
+/// Hasta cuantos bits de numero de aparato se cubren. En PCIe el numero tiene 16,
+/// pero el que ve el SMMU puede estar corrido: en una maquina con varias raices, las
+/// de mas alla arrancan mas arriba. El tope real sale de lo que diga la maquina.
+const MAX_SID_BITS: u32 = 20;
+/// Y cuantos si no dice nada: el bus entero.
+const BUS_BITS: u32 = 16;
 
 /// Cuantas paginas de 4 KiB hay para repartir entre tablas de streams de nivel 2
 /// y tablas de traduccion. Es el mismo pozo para las dos cosas porque las dos
@@ -151,16 +159,6 @@ impl Shape {
     }
 }
 
-static mut SHAPE: Shape = Shape::new(MAX_BITS);
-
-/// En cual de las dos etapas se traduce.
-///
-/// La etapa 2 es la natural para esto —la entrada del aparato lleva directo la
-/// raiz de sus tablas— y la 1 es la que usa un sistema operativo comun, con un
-/// descriptor en el medio. **Las dos son opcionales**: hay SMMUs que traen una
-/// sola. Con una alcanza, y cual es lo dice la maquina (P4).
-static mut STAGE_1: bool = false;
-
 #[repr(C, align(4096))]
 struct Pages([[u64; 512]; POOL]);
 
@@ -174,59 +172,65 @@ static mut TAKEN: [u64; POOL / 64] = [0; POOL / 64];
 /// Cuantos dominios ya se dieron.
 static mut DOMAINS: u64 = 0;
 
-/// La tabla de streams de nivel 1. El silicio se come los bits de abajo de la
-/// direccion que le demos, asi que tiene que estar alineada a su tamano: 8 KiB.
-///
-/// **Se pide el doble de lugar y se alinea a mano, y no es un rodeo.** Un
-/// `align` mayor que la pagina es una promesa que el cargador no cumple: el
-/// linker deja el simbolo alineado adentro de la imagen, pero UEFI carga la
-/// imagen en una direccion alineada a 4 KiB, y ahi una alineacion de 8 KiB se
-/// pierde. Lo caro no es que la tabla quede desalineada — es que **el
-/// compilador le cree al `align`** y, sabiendo que los bits de abajo "son
-/// cero", simplifique la mascara con la que se arma la direccion. La tabla
-/// termina apuntando una pagina mas abajo y el SMMU lee ceros donde escribimos.
-#[repr(C, align(4096))]
-struct StreamL1([u64; 2 * L1_ENTRIES]);
-static mut STREAMS: StreamL1 = StreamL1([0; 2 * L1_ENTRIES]);
+/// Uno de los SMMU de la maquina, encendido.
+struct Unit {
+    /// Donde estan sus registros.
+    base: u64,
+    /// La tabla de streams de nivel 1. El silicio se come los bits de abajo de la
+    /// direccion que le demos, asi que tiene que estar alineada a su tamano.
+    ///
+    /// **Sale del pozo, que alinea a mano, y no es un rodeo.** Un `align` mayor que
+    /// la pagina es una promesa que el cargador no cumple: el linker deja el simbolo
+    /// alineado adentro de la imagen, pero UEFI la carga en una direccion alineada a
+    /// 4 KiB. Lo caro no es que la tabla quede desalineada — es que **el compilador
+    /// le cree al `align`** y, sabiendo que los bits de abajo "son cero", simplifica
+    /// la mascara con la que se arma la direccion. La tabla terminaba apuntando una
+    /// pagina mas abajo y el SMMU leia ceros donde escribimos.
+    streams: u64,
+    /// Cuantos bits de numero de aparato cubre esa tabla.
+    sid_bits: u32,
+    /// Los dos anillos, que entran en la misma pagina. El de comandos lleva dos
+    /// palabras por comando y el de eventos cuatro.
+    commands: u64,
+    events: u64,
+    /// Cuantos bits de indice tiene cada uno. Puede ser menos que `QUEUE_BITS` si el
+    /// silicio no los acepta tan grandes.
+    command_bits: u32,
+    event_bits: u32,
+    /// En cual de las dos etapas traduce.
+    ///
+    /// La 2 es la natural para esto —la entrada del aparato lleva directo la raiz de
+    /// sus tablas— y la 1 es la que usa un sistema operativo comun, con un
+    /// descriptor en el medio. **Las dos son opcionales**: hay SMMUs que traen una
+    /// sola. Con una alcanza, y cual es lo dice la maquina (P4).
+    stage_1: bool,
+    shape: Shape,
+}
 
-/// Donde arranca de verdad la tabla, ya alineada. Se calcula una sola vez, en
-/// el encendido, y todos la leen de aca: que la direccion sea un dato de
-/// runtime es lo que le saca al compilador la suposicion que rompio esto.
-static mut STRTAB: u64 = 0;
+/// Los que estan encendidos. Todos o ninguno: ver `install`.
+static mut UNITS: [Option<Unit>; acpi::MAX_IOMMUS] = [const { None }; acpi::MAX_IOMMUS];
 
-/// El anillo de comandos: dos palabras por comando.
-#[repr(C, align(4096))]
-struct Commands([u64; 2 * QUEUE_ENTRIES]);
-static mut CMDQ: Commands = Commands([0; 2 * QUEUE_ENTRIES]);
-
-/// El de eventos: cuatro palabras por evento.
-#[repr(C, align(4096))]
-struct Events([u64; 4 * QUEUE_ENTRIES]);
-static mut EVENTQ: Events = Events([0; 4 * QUEUE_ENTRIES]);
-
-static mut BASE: u64 = 0;
-static mut ENABLED: bool = false;
-/// Cuantos bits de numero de aparato cubre la tabla, ya recortado a lo que la
-/// maquina dice que puede nombrar.
-static mut SID_BITS: u32 = 0;
-/// Cuantos bits de indice tiene cada anillo. Puede ser menos que `QUEUE_BITS` si
-/// el silicio no acepta anillos tan grandes.
-static mut CMDQ_BITS: u32 = QUEUE_BITS;
-static mut EVENTQ_BITS: u32 = QUEUE_BITS;
 /// Cuantos accesos nego el silicio desde el arranque. Se cuenta al vaciar la
 /// cola: si no se vaciara, se llenaria y los siguientes se perderian.
 static mut DENIED: u64 = 0;
 
-unsafe fn read32(off: u64) -> u32 {
-    core::ptr::read_volatile((BASE + off) as *const u32)
+fn units() -> impl Iterator<Item = &'static Unit> {
+    // SAFETY: los escribe `install`, una vez, antes de que nadie pregunte.
+    unsafe { &*core::ptr::addr_of!(UNITS) }.iter().flatten()
 }
 
-unsafe fn write32(off: u64, v: u32) {
-    core::ptr::write_volatile((BASE + off) as *mut u32, v);
-}
+impl Unit {
+    unsafe fn read32(&self, off: u64) -> u32 {
+        core::ptr::read_volatile((self.base + off) as *const u32)
+    }
 
-unsafe fn write64(off: u64, v: u64) {
-    core::ptr::write_volatile((BASE + off) as *mut u64, v);
+    unsafe fn write32(&self, off: u64, v: u32) {
+        core::ptr::write_volatile((self.base + off) as *mut u32, v);
+    }
+
+    unsafe fn write64(&self, off: u64, v: u64) {
+        core::ptr::write_volatile((self.base + off) as *mut u64, v);
+    }
 }
 
 /// Que lo escrito hasta aca se vea antes que lo que viene despues.
@@ -297,15 +301,15 @@ unsafe fn give_page(addr: u64) {
 /// El anillo tiene un indice de productor y uno de consumidor, y el bit de
 /// arriba del indice dice cuantas vueltas lleva dado: sin el, un anillo lleno y
 /// uno vacio se verian iguales.
-unsafe fn push(dw0: u64, dw1: u64) -> Result<(), &'static str> {
-    let mask = (1u32 << CMDQ_BITS) - 1;
-    let wrap = 1u32 << CMDQ_BITS;
+unsafe fn push(u: &Unit, dw0: u64, dw1: u64) -> Result<(), &'static str> {
+    let mask = (1u32 << u.command_bits) - 1;
+    let wrap = 1u32 << u.command_bits;
 
-    let prod = read32(CMDQ_PROD);
+    let prod = u.read32(CMDQ_PROD);
     // Esperar lugar: lleno es "el productor le lleva una vuelta al consumidor".
     let mut rounds = 0;
     loop {
-        let cons = read32(CMDQ_CONS);
+        let cons = u.read32(CMDQ_CONS);
         if (prod & mask) != (cons & mask) || (prod & wrap) == (cons & wrap) {
             break;
         }
@@ -317,15 +321,15 @@ unsafe fn push(dw0: u64, dw1: u64) -> Result<(), &'static str> {
     }
 
     let slot = (prod & mask) as usize * 2;
-    let q = &mut (*core::ptr::addr_of_mut!(CMDQ)).0;
-    q[slot] = dw0;
-    q[slot + 1] = dw1;
-    publish(core::ptr::addr_of!(q[slot]) as u64, 16);
+    let at = (u.commands as *mut u64).add(slot);
+    *at = dw0;
+    *at.add(1) = dw1;
+    publish(at as u64, 16);
 
     // Y recien ahora avisar. Al reves, el silicio podria leer la ranura antes de
     // que este escrita.
     let next = if (prod & mask) == mask { (prod ^ wrap) & !mask } else { prod + 1 };
-    write32(CMDQ_PROD, next);
+    u.write32(CMDQ_PROD, next);
     Ok(())
 }
 
@@ -334,11 +338,11 @@ unsafe fn push(dw0: u64, dw1: u64) -> Result<(), &'static str> {
 /// Es la unica forma de saber que las invalidaciones de arriba ya ocurrieron:
 /// dejar el comando no es que se haya ejecutado, y creer que si es el error que
 /// hace que un permiso recien dado no ande una vez de cada tantas.
-unsafe fn sync() -> Result<(), &'static str> {
-    push(CMD_SYNC, 0)?;
-    let prod = read32(CMDQ_PROD);
+unsafe fn sync(u: &Unit) -> Result<(), &'static str> {
+    push(u, CMD_SYNC, 0)?;
+    let prod = u.read32(CMDQ_PROD);
     let mut rounds = 0;
-    while read32(CMDQ_CONS) != prod {
+    while u.read32(CMDQ_CONS) != prod {
         rounds += 1;
         if rounds > 10_000_000 {
             return Err("the SMMU did not finish its commands");
@@ -349,18 +353,18 @@ unsafe fn sync() -> Result<(), &'static str> {
 }
 
 /// Que se olvide de todo lo que tenia cacheado sobre un aparato.
-unsafe fn invalidate(sid: u32) -> Result<(), &'static str> {
+unsafe fn invalidate(u: &Unit, sid: u32) -> Result<(), &'static str> {
     // Con el ultimo campo en cero olvida tambien el descriptor de arriba, que
     // puede haberse armado recien.
-    push(CMD_CFGI_STE | ((sid as u64) << 32), 0)?;
-    if STAGE_1 {
-        push(CMD_CFGI_CD_ALL | ((sid as u64) << 32), 0)?;
-        push(CMD_TLBI_NSNH_ALL, 0)?;
-        return sync();
+    push(u, CMD_CFGI_STE | ((sid as u64) << 32), 0)?;
+    if u.stage_1 {
+        push(u, CMD_CFGI_CD_ALL | ((sid as u64) << 32), 0)?;
+        push(u, CMD_TLBI_NSNH_ALL, 0)?;
+        return sync(u);
     }
-    let vmid = *entry_for(sid)?.add(2) & 0xFFFF;
-    push(CMD_TLBI_S12_VMALL | (vmid << 32), 0)?;
-    sync()
+    let vmid = *entry_for(u, sid)?.add(2) & 0xFFFF;
+    push(u, CMD_TLBI_S12_VMALL | (vmid << 32), 0)?;
+    sync(u)
 }
 
 // ---------------------------------------------------------------------------
@@ -369,11 +373,11 @@ unsafe fn invalidate(sid: u32) -> Result<(), &'static str> {
 
 /// La entrada de 64 bytes de un aparato, armando la tabla de nivel 2 si es la
 /// primera vez que aparece uno de ese grupo.
-unsafe fn entry_for(sid: u32) -> Result<*mut u64, &'static str> {
-    if sid >= (1 << SID_BITS) {
+unsafe fn entry_for(u: &Unit, sid: u32) -> Result<*mut u64, &'static str> {
+    if sid >= (1 << u.sid_bits) {
         return Err("this machine names no device with that number");
     }
-    let top = (STRTAB as *mut u64).add((sid >> SPLIT) as usize);
+    let top = (u.streams as *mut u64).add((sid >> SPLIT) as usize);
     let bottom = (sid & ((1 << SPLIT) - 1)) as usize;
 
     // Los cinco bits de abajo del descriptor son el `span`: cuantas entradas
@@ -392,12 +396,12 @@ unsafe fn entry_for(sid: u32) -> Result<*mut u64, &'static str> {
 ///
 /// Cada aparato tiene las suyas: compartirlas seria que permitirle algo a uno se
 /// lo permita al otro, y eso ya no seria lo que el agente declaro.
-unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
-    let ste = entry_for(sid)?;
+unsafe fn tables_for(u: &Unit, sid: u32, oas: u64) -> Result<u64, &'static str> {
+    let ste = entry_for(u, sid)?;
 
     // Bit 0: la entrada vale. Si ya valia, sus tablas son las que ya estaban.
     if *ste & 1 != 0 {
-        if STAGE_1 {
+        if u.stage_1 {
             let context = (*ste & 0x000F_FFFF_FFFF_FFC0) as *const u64;
             return Ok(*context.add(1) & 0x000F_FFFF_FFFF_FFF0);
         }
@@ -407,11 +411,11 @@ unsafe fn tables_for(sid: u32, oas: u64) -> Result<u64, &'static str> {
     if DOMAINS >= MAX_VMID {
         return Err("no iommu domains left");
     }
-    let shape = SHAPE;
+    let shape = u.shape;
     let root = take_pages(shape.root_pages).ok_or("no table pages left")?;
     DOMAINS += 1;
 
-    if STAGE_1 {
+    if u.stage_1 {
         let Some(context) = take_page() else {
             give_page(root);
             return Err("no table pages left");
@@ -519,13 +523,14 @@ const S1_DEVICE: u64 = 1 << 2;
 /// Si falla por la mitad, lo que se alcanzo a poner queda puesto: el que llama lo
 /// saca pidiendo lo contrario.
 unsafe fn map(
+    u: &Unit,
     root: u64,
     start: u64,
     bytes: u64,
     allow: bool,
     attributes: u64,
 ) -> Result<(), &'static str> {
-    let levels = SHAPE.levels as usize;
+    let levels = u.shape.levels as usize;
     let last = (start + bytes - 1) & !0xFFF;
     let mut addr = start & !0xFFF;
     loop {
@@ -591,13 +596,13 @@ unsafe fn map(
 ///
 /// CR0 no se aplica al escribirlo: hay un registro aparte que dice que quedo
 /// puesto de verdad. Un encendido que no ocurrio se ve igual que uno que si.
-unsafe fn commit(cr0: u32) -> Result<(), &'static str> {
-    write32(CR0, cr0);
+unsafe fn commit(u: &Unit, cr0: u32) -> Result<(), &'static str> {
+    u.write32(CR0, cr0);
     let mut rounds = 0;
     // Los bits enteros, y no "que esten los que pedi": pidiendo apagar todo, eso
     // se cumple solo, y se le cambiaban las tablas a un SMMU todavia prendido.
     let mask = CR0_SMMUEN | CR0_EVENTQEN | CR0_CMDQEN;
-    while read32(CR0ACK) & mask != cr0 & mask {
+    while u.read32(CR0ACK) & mask != cr0 & mask {
         rounds += 1;
         if rounds > 1_000_000 {
             return Err("the SMMU did not confirm its new state");
@@ -607,25 +612,57 @@ unsafe fn commit(cr0: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Enciende el SMMU con la tabla de streams vacia (D8).
+/// Enciende todos los SMMU de la maquina, con sus tablas de streams vacias (D8).
 ///
-/// Vacia significa que **ningun aparato llega a ninguna parte**: sin descriptor
-/// de nivel 1, el aparato no tiene entrada, y un pedido asi se aborta y **se
-/// anota en la cola de eventos**. Es el punto de partida contra el que
-/// `dma.allow` significa algo — y ademas se puede leer, que es P5 aplicado a lo
-/// que hacen los aparatos.
+/// Vacias significa que **ningun aparato llega a ninguna parte**: sin descriptor de
+/// nivel 1, el aparato no tiene entrada, y un pedido asi se aborta y **se anota en
+/// la cola de eventos**. Es el punto de partida contra el que `dma.allow` significa
+/// algo — y ademas se puede leer, que es P5 aplicado a lo que hacen los aparatos.
+///
+/// Todos o ninguno. Si uno no se puede, los aparatos que estan detras van sueltos, y
+/// decir que nadie llega a la memoria seria mentira justo donde mas importa. Se
+/// apagan los que se hayan prendido y se dice por que.
 ///
 /// # Safety
 ///
 /// Solo despues de `ExitBootServices`.
-pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
-    BASE = hw.base;
+pub unsafe fn install(hw: &Iommu, streams: &[Route]) -> Result<(), &'static str> {
+    let all = &mut *core::ptr::addr_of_mut!(UNITS);
+    for (place, base) in all.iter_mut().zip(hw.units) {
+        match start(*base, streams) {
+            Ok(unit) => *place = Some(unit),
+            Err(e) => {
+                for on in all.iter_mut() {
+                    if let Some(unit) = on.take() {
+                        let _ = commit(&unit, 0);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enciende uno.
+unsafe fn start(base: u64, streams: &[Route]) -> Result<Unit, &'static str> {
+    let mut u = Unit {
+        base,
+        streams: 0,
+        sid_bits: 0,
+        commands: 0,
+        events: 0,
+        command_bits: 0,
+        event_bits: 0,
+        stage_1: false,
+        shape: Shape::new(MAX_BITS),
+    };
 
     // Antes de programarlo, preguntarle si puede hacer lo que se le va a pedir.
     // Suponerlo seria escribir registros que quiza no existen y creer que
     // anduvo (P4).
-    let idr0 = read32(IDR0);
-    STAGE_1 = match idr0 & 0b11 {
+    let idr0 = u.read32(IDR0);
+    u.stage_1 = match idr0 & 0b11 {
         0b00 => return Err("this SMMU translates in neither stage"),
         // El bit 0 es la etapa 2. Si esta, es la que se usa.
         bits => bits & 1 == 0,
@@ -633,17 +670,25 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
     if (idr0 >> 27) & 0b11 == 0 {
         return Err("this SMMU has no two-level stream table");
     }
-    let idr1 = read32(IDR1);
-    SID_BITS = (idr1 & 0x3F).min(MAX_SID_BITS);
-    CMDQ_BITS = QUEUE_BITS.min((idr1 >> 21) & 0x1F);
-    EVENTQ_BITS = QUEUE_BITS.min((idr1 >> 16) & 0x1F);
-    if SID_BITS <= SPLIT || CMDQ_BITS < 2 || EVENTQ_BITS < 2 {
+    let idr1 = u.read32(IDR1);
+    // El numero mas alto con el que le puede llegar alguien, en bits.
+    let wanted = streams
+        .iter()
+        .filter(|r| r.target == base)
+        .map(|r| u32::BITS - r.to.saturating_add(r.count - 1).leading_zeros())
+        .max()
+        .unwrap_or(BUS_BITS)
+        .clamp(SPLIT + 1, MAX_SID_BITS);
+    u.sid_bits = (idr1 & 0x3F).min(wanted);
+    u.command_bits = QUEUE_BITS.min((idr1 >> 21) & 0x1F);
+    u.event_bits = QUEUE_BITS.min((idr1 >> 16) & 0x1F);
+    if u.sid_bits <= SPLIT || u.command_bits < 2 || u.event_bits < 2 {
         return Err("this SMMU is smaller than what the kernel knows how to build");
     }
     // Cuantos bits de direccion fisica maneja, y con eso la forma de las tablas.
     const WIDTHS: [u32; 8] = [32, 36, 40, 42, 44, 48, 52, 56];
-    let width = WIDTHS[(read32(IDR5) & 0b111) as usize];
-    SHAPE = if STAGE_1 {
+    let width = WIDTHS[(u.read32(IDR5) & 0b111) as usize];
+    u.shape = if u.stage_1 {
         // Aca la entrada siempre puede ser de 48 bits, maneje los que maneje la
         // salida: lo que no puede es pedir mas arriba de eso.
         Shape { bits: width.min(48), levels: 4, root_pages: 1 }
@@ -651,48 +696,70 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
         Shape::new(width.min(MAX_BITS))
     };
 
+    // Un descriptor de 8 bytes por cada grupo de 64 aparatos, y una pagina para los
+    // dos anillos.
+    let size = 8usize << (u.sid_bits - SPLIT);
+    u.streams = take_pages(size.div_ceil(4096)).ok_or("no pages left for the stream table")?;
+    u.commands = take_page().ok_or("no pages left for the SMMU queues")?;
+    u.events = u.commands + 2048;
+    const _: () = assert!(16 * QUEUE_ENTRIES <= 2048 && 32 * QUEUE_ENTRIES <= 2048);
+
     // Apagado para configurarlo, y sin errores viejos colgando: el firmware
     // pudo haberlo usado para leer el disco.
-    commit(0)?;
-    write32(GERRORN, read32(GERROR));
+    commit(&u, 0)?;
+    u.write32(GERRORN, u.read32(GERROR));
     // Como lee el silicio las tablas y los anillos: cacheando y compartido con
     // los nucleos, que es lo que corresponde a memoria normal del kernel.
-    write32(CR1, (3 << 10) | (1 << 8) | (1 << 6) | (3 << 4) | (1 << 2) | 1);
+    u.write32(CR1, (3 << 10) | (1 << 8) | (1 << 6) | (3 << 4) | (1 << 2) | 1);
     // Que anote tambien al aparato que no tiene entrada. Es el caso de **todos**
     // al principio, y sin esto su DMA se niega sin dejar rastro.
-    write32(CR2, 1 << 1);
+    u.write32(CR2, 1 << 1);
 
-    // Alineada a mano a su propio tamano: ver el comentario de `StreamL1`.
-    let size = (L1_ENTRIES * 8) as u64;
-    STRTAB = (core::ptr::addr_of!(STREAMS) as u64).next_multiple_of(size);
-    core::ptr::write_bytes(STRTAB as *mut u8, 0, size as usize);
-    publish(STRTAB, size as usize);
-    write64(STRTAB_BASE, STRTAB);
+    u.write64(STRTAB_BASE, u.streams);
     // En dos niveles (formato 1), partiendo el numero de aparato en `SPLIT`.
-    write32(STRTAB_BASE_CFG, (1 << 16) | (SPLIT << 6) | SID_BITS);
+    u.write32(STRTAB_BASE_CFG, (1 << 16) | (SPLIT << 6) | u.sid_bits);
 
-    let cmdq = core::ptr::addr_of!(CMDQ) as u64;
-    write64(CMDQ_BASE, (cmdq & 0x000F_FFFF_FFFF_FFE0) | CMDQ_BITS as u64);
-    write32(CMDQ_PROD, 0);
-    write32(CMDQ_CONS, 0);
-    commit(CR0_CMDQEN)?;
+    u.write64(CMDQ_BASE, (u.commands & 0x000F_FFFF_FFFF_FFE0) | u.command_bits as u64);
+    u.write32(CMDQ_PROD, 0);
+    u.write32(CMDQ_CONS, 0);
+    commit(&u, CR0_CMDQEN)?;
 
     // Recien ahora se le puede hablar. Que se olvide de toda configuracion y de
     // toda traduccion que tuviera de antes.
-    push(CMD_CFGI_STE_RANGE, 31)?;
-    push(CMD_TLBI_NSNH_ALL, 0)?;
-    sync()?;
+    push(&u, CMD_CFGI_STE_RANGE, 31)?;
+    push(&u, CMD_TLBI_NSNH_ALL, 0)?;
+    sync(&u)?;
 
-    let eventq = core::ptr::addr_of!(EVENTQ) as u64;
-    write64(EVENTQ_BASE, (eventq & 0x000F_FFFF_FFFF_FFE0) | EVENTQ_BITS as u64);
-    write32(EVENTQ_PROD, 0);
-    write32(EVENTQ_CONS, 0);
-    commit(CR0_CMDQEN | CR0_EVENTQEN)?;
+    u.write64(EVENTQ_BASE, (u.events & 0x000F_FFFF_FFFF_FFE0) | u.event_bits as u64);
+    u.write32(EVENTQ_PROD, 0);
+    u.write32(EVENTQ_CONS, 0);
+    commit(&u, CR0_CMDQEN | CR0_EVENTQEN)?;
 
-    commit(CR0_CMDQEN | CR0_EVENTQEN | CR0_SMMUEN)?;
+    commit(&u, CR0_CMDQEN | CR0_EVENTQEN | CR0_SMMUEN)?;
     barrier();
-    ENABLED = true;
-    Ok(())
+    Ok(u)
+}
+
+/// Cual SMMU le toca a ese aparato, y con que numero lo ve.
+fn seen_as(hw: &Hardware, device: u32) -> Result<(&'static Unit, u32), &'static str> {
+    if units().next().is_none() {
+        return Err("the SMMU is not on");
+    }
+    if hw.streams.is_empty() {
+        // La maquina no dice nada. Lo unico que se puede suponer es que hay uno y
+        // que no cambia los numeros; con varios, elegir seria adivinar.
+        let mut all = units();
+        return match (all.next(), all.next()) {
+            (Some(u), None) => Ok((u, device)),
+            _ => Err("the machine does not say which SMMU that device goes through"),
+        };
+    }
+    // Uno que no pasa por ninguno llega a toda la memoria, y no hay permiso que darle
+    // ni que sacarle. Contestar que si seria prometer que alguien lo hace cumplir.
+    let (base, sid) =
+        acpi::route(hw.streams, device).ok_or("no SMMU stands in front of that device")?;
+    let unit = units().find(|u| u.base == base).ok_or("the SMMU of that device is not on")?;
+    Ok((unit, sid))
 }
 
 /// Declara que un aparato puede —o ya no puede— tocar un rango de memoria.
@@ -702,6 +769,7 @@ pub unsafe fn install(hw: &Iommu) -> Result<(), &'static str> {
 /// El rango tiene que estar mapeado. Lo que el aparato haga adentro es asunto
 /// del agente (P2).
 pub unsafe fn set_access(
+    hw: &Hardware,
     device: u32,
     start: u64,
     bytes: u64,
@@ -710,30 +778,28 @@ pub unsafe fn set_access(
     if bytes == 0 {
         return Err("an empty range cannot be declared");
     }
-    if !ENABLED {
-        return Err("the SMMU is not on");
-    }
-    if start.checked_add(bytes).is_none_or(|end| end > 1 << SHAPE.bits) {
+    let (u, sid) = seen_as(hw, device)?;
+    if start.checked_add(bytes).is_none_or(|end| end > 1 << u.shape.bits) {
         return Err("the device cannot reach addresses that high");
     }
 
     // Si lo que hay ahi son registros y no memoria, se llega de otra forma.
     let claim = kernel_core::claims::all().find(|c| c.start <= start && start < c.end());
     let registers = matches!(claim.map(|c| c.kind), Some(Kind::Mmio | Kind::Unreported));
-    let attributes = match (STAGE_1, registers) {
+    let attributes = match (u.stage_1, registers) {
         (false, false) => S2AP_RW | MEMATTR,
         (false, true) => S2AP_RW | MEMATTR_DEVICE,
         (true, false) => S1_RW | S1_NORMAL,
         (true, true) => S1_RW | S1_DEVICE,
     };
 
-    let oas = (read32(IDR5) & 0b111).min(5) as u64;
-    let root = tables_for(device, oas)?;
-    let mapped = map(root, start, bytes, allow, attributes);
+    let oas = (u.read32(IDR5) & 0b111).min(5) as u64;
+    let root = tables_for(u, sid, oas)?;
+    let mapped = map(u, root, start, bytes, allow, attributes);
     // Y que se olvide de lo que tenia cacheado: sin esto, el silicio se acuerda
     // de haber negado esa direccion y la sigue negando. Aunque haya fallado por la
     // mitad: lo que se alcanzo a cambiar, cambio.
-    invalidate(device)?;
+    invalidate(u, sid)?;
     mapped
 }
 
@@ -745,29 +811,32 @@ pub unsafe fn set_access(
 /// sirve. Cada evento son 32 bytes con la causa, el aparato y la direccion; por
 /// ahora solo se cuentan.
 pub fn faults() -> Option<u64> {
-    // SAFETY: `install` dejo la direccion, y el identity map la cubre.
-    unsafe {
-        if BASE == 0 || !ENABLED {
-            return None;
+    units().next()?;
+    for u in units() {
+        // SAFETY: esta encendido, y el identity map cubre sus registros.
+        unsafe {
+            let mask = (1u32 << u.event_bits) - 1;
+            let wrap = 1u32 << u.event_bits;
+            let prod = u.read32(EVENTQ_PROD);
+            let cons = u.read32(EVENTQ_CONS);
+            if prod != cons {
+                let n = if (prod & wrap) == (cons & wrap) {
+                    (prod & mask).wrapping_sub(cons & mask)
+                } else {
+                    (1 << u.event_bits) - (cons & mask) + (prod & mask)
+                };
+                DENIED += n as u64;
+                u.write32(EVENTQ_CONS, prod);
+            }
         }
-        let mask = (1u32 << EVENTQ_BITS) - 1;
-        let wrap = 1u32 << EVENTQ_BITS;
-        let prod = read32(EVENTQ_PROD);
-        let cons = read32(EVENTQ_CONS);
-        if prod != cons {
-            let n = if (prod & wrap) == (cons & wrap) {
-                (prod & mask).wrapping_sub(cons & mask)
-            } else {
-                (1 << EVENTQ_BITS) - (cons & mask) + (prod & mask)
-            };
-            DENIED += n as u64;
-            write32(EVENTQ_CONS, prod);
-        }
-        Some(DENIED)
     }
+    unsafe { Some(DENIED) }
 }
 
-/// Si la traduccion esta encendida, segun el silicio y no segun nosotros.
+/// Si la traduccion esta encendida **en todos**, segun el silicio y no segun
+/// nosotros.
 pub fn is_on() -> bool {
-    unsafe { BASE != 0 && read32(CR0ACK) & CR0_SMMUEN != 0 }
+    units().next().is_some()
+        // SAFETY: idem.
+        && units().all(|u| unsafe { u.read32(CR0ACK) & CR0_SMMUEN != 0 })
 }

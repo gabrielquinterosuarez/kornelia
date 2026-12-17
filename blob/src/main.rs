@@ -95,6 +95,11 @@ pub extern "C" fn blob_entry(base: u64) -> ! {
 /// **No alcanza con mirar el primer bus.** En una maquina de verdad el disco suele
 /// colgar de un puente, en un bus propio, y en el cero no hay ninguno. Se empieza
 /// por el primero y cada puente que aparece suma el que tiene del otro lado.
+///
+/// Y si asi no aparece, los demas. Una maquina grande tiene **varias raices**, y a
+/// las otras no se llega por ningun puente de esta: cuales son lo dice ACPI en un
+/// lenguaje que no se interpreta, asi que se miran todos. Cuesta, y por eso va
+/// segundo.
 fn find_nvme(k: &mut kernel::Session, pcie: &kernel::Bus) -> Option<(u64, u64)> {
     // Que buses falta mirar, un bit cada uno. Cuatro numeros y no un arreglo: son
     // 256 bits, y poner un arreglo en cero puede terminar en un `memset`, que en
@@ -112,14 +117,23 @@ fn find_nvme(k: &mut kernel::Session, pcie: &kernel::Bus) -> Option<(u64, u64)> 
     mark((&mut b0, &mut b1, &mut b2, &mut b3), pcie.first);
 
     let mut bus = pcie.first;
-    while bus <= pcie.last {
+    let mut everywhere = false;
+    loop {
+        if bus > pcie.last {
+            if everywhere {
+                return None;
+            }
+            everywhere = true;
+            bus = pcie.first;
+        }
         let word = match bus / 64 {
             0 => b0,
             1 => b1,
             2 => b2,
             _ => b3,
         };
-        if word & (1 << (bus % 64)) == 0 {
+        // En la segunda vuelta, justo los que la primera salteo.
+        if (word & (1 << (bus % 64)) == 0) != everywhere {
             bus += 1;
             continue;
         }
@@ -150,7 +164,7 @@ fn find_nvme(k: &mut kernel::Session, pcie: &kernel::Bus) -> Option<(u64, u64)> 
             if header & 0x7F == 1 {
                 // Un puente: del otro lado hay un bus, y su numero lo dice el.
                 let next = k.read_u32(cfg.handle, at + 0x18).unwrap_or(0) >> 8 & 0xFF;
-                if next as u64 > bus {
+                if next as u64 > bus && !everywhere {
                     mark((&mut b0, &mut b1, &mut b2, &mut b3), next as u64);
                 }
             }
@@ -162,7 +176,6 @@ fn find_nvme(k: &mut kernel::Session, pcie: &kernel::Bus) -> Option<(u64, u64)> 
         k.release(cfg.handle);
         bus += 1;
     }
-    None
 }
 
 /// Donde tiene sus registros el aparato: su primer BAR.

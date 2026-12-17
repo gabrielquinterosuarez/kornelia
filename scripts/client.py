@@ -1201,21 +1201,11 @@ def test_msi(proc, timeout, arch):
         print("  FALLA: la maquina no informa PCIe")
         return 1
     needs_device = bool((d["interrupts"]["msi"] or {}).get("needs_device"))
-    ok, cfg = ask_verb(175, "mem.claim", {"at": d["pcie"]["base"], "bytes": 1 << 20})
-    if not ok:
-        print(f"  no se pudo mirar el bus: {cfg}")
-        return 1
-    slot = None
-    for dev in range(32):
-        off = dev << 15
-        ok, x = ask_verb(176, "mem.read", {"handle": cfg["handle"], "off": off, "len": 4})
-        if ok and int.from_bytes(x["bytes"], "little") == EDU_ID:
-            slot = off
-            break
-    if slot is None:
+    cfg, device = find_on_bus(ask_verb, 175, d["pcie"], EDU_ID)
+    if device is None:
         print("  FALLA: no hay un aparato con MSI en este bus")
         return 1
-    device = (slot >> 15) << 3
+    slot = device << 12
 
     if needs_device:
         ok, r = ask_verb(173, "irq.install", {"handle": h, "msi": True})
@@ -2514,7 +2504,29 @@ def test_on_core(proc, timeout, arch):
 NVME_CLASS = (0x01, 0x08, 0x02)
 
 
-def pcie_scan(ask_verb, ident, ecam):
+def find_on_bus(ask_verb, ident, pcie, who):
+    """Busca un aparato por su identificador. Devuelve (ventana, numero en el bus).
+
+    Primero en el bus cero, y si no esta en los demas, **todos**: puede haber otra
+    raiz que no cuelgue de ningun puente. La ventana queda reclamada, de un bus o de
+    todos segun donde haya aparecido.
+    """
+    buses = pcie["bus_end"] - pcie["bus_start"] + 1
+    for first, last in ((0, 1), (1, buses)):
+        ok, cfg = ask_verb(ident, "mem.claim", {"at": pcie["base"], "bytes": last << 20})
+        if not ok:
+            print(f"  no se pudo mirar el bus: {cfg}")
+            return None, None
+        for bdf in range(first << 8, last << 8, 8):
+            ok, r = ask_verb(ident, "mem.read",
+                             {"handle": cfg["handle"], "off": bdf << 12, "len": 4})
+            if ok and int.from_bytes(r["bytes"], "little") == who:
+                return cfg, bdf
+        ask_verb(ident, "release", {"handle": cfg["handle"]})
+    return None, None
+
+
+def pcie_scan(ask_verb, ident, ecam, everywhere=False):
     """Recorre PCIe y devuelve lo que hay: (bdf, offset, id, clase, bar0).
 
     Es lo mismo que hace el cargador desde el blob, y por los mismos verbos: el
@@ -2523,6 +2535,8 @@ def pcie_scan(ask_verb, ident, ecam):
     Empieza por el primer bus, y cada puente que encuentra suma el que tiene del
     otro lado. Quedarse con el primero andaba en la maquina de prueba y no en una
     de verdad, donde el disco suele estar atras de uno.
+
+    Con `everywhere`, todos: los buses de otra raiz no cuelgan de ningun puente.
     """
     ok, d = ask_verb(ident, "describe", {"what": ["pcie"]})
     buses = d["pcie"]["bus_end"] - d["pcie"]["bus_start"] + 1
@@ -2532,7 +2546,7 @@ def pcie_scan(ask_verb, ident, ecam):
         # misma sesion no lo solto, y eso no se parece en nada a "no hay bus".
         return None, cfg
     found = []
-    pending = [0]
+    pending = list(range(buses)) if everywhere else [0]
     for bus in pending:
         for dev in range(32):
             off = (bus << 20) | (dev << 15)
@@ -2680,6 +2694,11 @@ class Nvme:
         if cfg is None:
             return f"no se pudo mirar el bus: {devices}"
         mine = [d for d in devices if d["class"] == NVME_CLASS]
+        if not mine:
+            # Puede colgar de otra raiz, a la que no se llega por ningun puente.
+            self.ask(self._id(), "release", {"handle": cfg["handle"]})
+            cfg, devices = pcie_scan(self.ask, self._id(), ecam, everywhere=True)
+            mine = [d for d in devices if d["class"] == NVME_CLASS]
         if not mine:
             self.ask(self._id(), "release", {"handle": cfg["handle"]})
             return "no hay un controlador NVMe en este bus"
@@ -5090,24 +5109,13 @@ def test_dma(proc, timeout, arch):
     if d["pcie"] is None:
         print("  la maquina no informa PCIe")
         return 1
-    ecam = d["pcie"]["base"]
-
     # Buscar el aparato recorriendo el bus, que es lo que haria el agente: el
     # kernel publica donde se configura PCIe, no que hay conectado (D4).
-    ok, cfg = ask_verb(101, "mem.claim", {"at": ecam, "bytes": 1 << 20})
-    if not ok:
-        print(f"  no se pudo mirar el bus: {cfg}")
-        return 1
-    bdf, slot = None, None
-    for dev in range(32):
-        off = dev << 15
-        ok, r = ask_verb(102, "mem.read", {"handle": cfg["handle"], "off": off, "len": 4})
-        if ok and int.from_bytes(r["bytes"], "little") == EDU_ID:
-            bdf, slot = dev << 3, off
-            break
+    cfg, bdf = find_on_bus(ask_verb, 101, d["pcie"], EDU_ID)
     if bdf is None:
         print("  FALLA: no hay un aparato con DMA en este bus")
         return 1
+    slot = bdf << 12
     print(f"  aparato encontrado: el bus lo llama {bdf:#x}")
 
     # Su ventana de registros, y permiso para que sea maestro del bus — sin eso

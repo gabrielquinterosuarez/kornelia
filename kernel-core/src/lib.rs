@@ -444,17 +444,14 @@ fn report_iommu<P: Platform>(
             u.kv("iommu", kind);
             let (units, kept) =
                 hw.iommu.map_or((0, 0), |i| (i.units.len(), i.reserved.len()));
-            // La promesa vale si se cumple para todos. De los de ARM se programa
-            // uno solo, y con varios los aparatos de los otros van sueltos: decir lo
-            // contrario era lo peor que se podía decir (P4).
-            if kind == "smmuv3" && units > 1 {
-                let _ = write!(
-                    u,
-                    "  on, but only 1 of {units}: devices behind the others reach all memory\r\n"
-                );
+            // La promesa vale si se cumple para todos, asi que se prenden todos o
+            // ninguno.
+            if units > 1 {
+                let _ = write!(u, "  on, all {units} of them. ");
             } else {
-                u.line("  on. with nothing declared, no device reaches memory");
+                let _ = u.write_str("  on. ");
             }
+            u.line("with nothing declared, no device reaches memory");
             if kept > 0 {
                 let _ = write!(u, "  except {kept} range(s) the firmware says it must keep\r\n");
             }

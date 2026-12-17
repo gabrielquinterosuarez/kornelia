@@ -42,6 +42,22 @@ if [ "${NO_ACPI:-0}" = "1" ]; then
     MACHINE=$MACHINE,acpi=off
 fi
 
+# SMMUS=2 arma una maquina con **dos raices de bus y un SMMU en cada una**, como un
+# servidor: el motor de DMA y la red quedan detras de uno y el disco detras del otro,
+# al que no se llega por ningun puente del primero. Pide un QEMU de los nuevos (10.2
+# en adelante); los de antes traen uno solo y fijo.
+DISK_ROOT=pcie.0
+SMMU_ARGS=()
+if [ "${SMMUS:-1}" = "2" ]; then
+    MACHINE=${MACHINE/,iommu=smmuv3/}
+    DISK_ROOT=other
+    SMMU_ARGS=(
+        -device arm-smmuv3,id=smmu0,primary-bus=pcie.0
+        -device pxb-pcie,id=other,bus_nr=8,bus=pcie.0
+        -device arm-smmuv3,id=smmu1,primary-bus=other
+    )
+fi
+
 # El disco del que el cargador se trae el payload (D19). Se arma aca y no en el
 # repo: es estado de la maquina de prueba, no fuente.
 # DISK=<ruta> usa otro disco. Sirve para correr dos maquinas a la vez sin que
@@ -122,7 +138,8 @@ exec qemu-system-aarch64 \
     `# dma_mask: sin esto el aparato recorta la direccion de DMA a 28 bits, en` \
     `# silencio. Como aca la RAM arranca en 1 GiB, ningun destino podia llegar` \
     `# nunca — y un DMA que no ocurre se ve igual que uno que el IOMMU bloqueo.` \
-    -device edu,dma_mask=0xffffffffffff \
+    "${SMMU_ARGS[@]}" \
+    -device edu,dma_mask=0xffffffffffff,bus=pcie.0 \
     `# Un disco NVMe, que es de donde D19 dice que el cargador se trae el resto:` \
     `# el blob entra en 256 KiB y el payload no tiene por que. Va vacio salvo que` \
     `# PAYLOAD= diga con que llenarlo, y se crea solo la primera vez.` \
@@ -130,7 +147,7 @@ exec qemu-system-aarch64 \
     `# Y cuelga de un puente, en un bus propio, que es donde suele estar en una` \
     `# maquina de verdad: con el disco en el bus cero nadie notaba que el` \
     `# cargador no miraba ningun otro.` \
-    -device pcie-root-port,id=behind,chassis=1 \
+    -device pcie-root-port,id=behind,chassis=1,bus="$DISK_ROOT" \
     -device nvme,serial=kornelia,drive=payload,bus=behind \
     `# La misma placa de red que en x86_64, y por eso mismo: una placa de red no` \
     `# se puede manejar por clase —02.00.00 solo dice "ethernet"—, asi que hay` \
@@ -140,7 +157,10 @@ exec qemu-system-aarch64 \
     `#` \
     `# NETPORT= por si se corren las dos maquinas a la vez: si el puerto del host` \
     `# esta tomado, QEMU no arranca.` \
-    -nic "user,model=e1000,hostfwd=udp::${NETPORT:-15556}-10.0.2.15:5555" \
+    `#` \
+    `# Todo lo que sigue dice en que bus va: con dos raices, QEMU elige la otra.` \
+    -netdev "user,id=net,hostfwd=udp::${NETPORT:-15556}-10.0.2.15:5555" \
+    -device e1000,netdev=net,bus=pcie.0 \
     `# Una pantalla. La maquina 'virt' no trae ninguna por omision —a diferencia` \
     `# de q35, que trae VGA— asi que sin esto el firmware no informa framebuffer` \
     `# y el kernel se queda sin su segundo cable (D5).` \
@@ -151,5 +171,6 @@ exec qemu-system-aarch64 \
     -device ramfb \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$AAVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file=target/AAVMF_VARS-aarch64.fd \
-    -drive format=raw,file=fat:rw:target/esp-aarch64 \
+    -drive format=raw,if=none,id=esp,file=fat:rw:target/esp-aarch64 \
+    -device virtio-blk-pci,drive=esp,bus=pcie.0 \
     "${SERIAL[@]}" "${QMP_ARGS[@]}" "${DISPLAY_ARGS[@]}" -no-reboot "$@"

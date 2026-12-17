@@ -178,7 +178,7 @@ impl Platform for AArch64 {
         let Some(unit) = hw.iommu else {
             return Err("this machine does not report an IOMMU");
         };
-        smmu::install(&unit)?;
+        smmu::install(&unit, hw.streams)?;
         Ok(unit.kind)
     }
 
@@ -201,7 +201,7 @@ impl Platform for AArch64 {
         if hw.iommu.is_none() {
             return Err("this machine does not report an IOMMU");
         }
-        smmu::set_access(device, start, bytes, allow)
+        smmu::set_access(hw, device, start, bytes, allow)
     }
 
     fn wake_core(&mut self, id: u64) {
