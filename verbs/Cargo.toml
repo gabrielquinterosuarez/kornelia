@@ -1,0 +1,16 @@
+[package]
+name = "verbs"
+version = "0.1.0"
+edition = "2021"
+
+# Como le habla al kernel el codigo del agente que corre **adentro** de la
+# maquina: las dos puertas, el CBOR y los pedidos. Lo usan `blob/` y `payload/`.
+#
+# No es parte del kernel ni comparte nada con el: es el lado de aca de los once
+# verbos, igual que `client.py` es el lado de afuera.
+
+[lib]
+# Son instrucciones que solo existen adentro de la maquina: en la de desarrollo
+# no hay nada que probar.
+test = false
+doctest = false

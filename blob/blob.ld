@@ -56,7 +56,7 @@ SECTIONS
      * arrancar, como hace un cargador. No alcanza con escribirlo en Rust —
      * llegar a las puntas de la tabla tambien pasa por la GOT, que es
      * justamente lo que todavia no esta armado— asi que necesita un arranque en
-     * ensamblador. Cuando haga falta, ese es el camino. */
+     * ensamblador. `payload/` lo hace asi (`start.rs`); el blob no lo necesita. */
     .got : { *(.got) *(.got.plt) *(.plt) *(.plt.*) }
     ASSERT(SIZEOF(.got) == 0, "el blob no puede tener GOT: ver el comentario de arriba")
 

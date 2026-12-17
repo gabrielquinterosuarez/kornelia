@@ -1,0 +1,30 @@
+[package]
+name = "payload"
+version = "0.1.0"
+edition = "2021"
+
+# El programa del agente que hace que la maquina atienda por red sola (D31).
+#
+# Es el unico crate del proyecto que tiene dependencias de afuera, y no es un
+# descuido: cifrado escrito a mano es la peor idea posible. El kernel sigue sin
+# ninguna, y lo comprueba `scripts/check-boundary.sh`.
+
+[lib]
+name = "payload"
+path = "src/lib.rs"
+doctest = false
+
+# La logica vive en la biblioteca, que se puede probar en la maquina de
+# desarrollo. El binario es solo como se entra y como se sale.
+[[bin]]
+name = "payload"
+path = "src/main.rs"
+test = false
+
+# Las versiones van clavadas: subirlas es un cambio que se decide, no algo que
+# pase solo.
+[dependencies]
+verbs = { path = "../verbs" }
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false }
+blake2 = { version = "=0.11.0", default-features = false }

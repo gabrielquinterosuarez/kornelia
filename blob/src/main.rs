@@ -29,12 +29,10 @@
 #![no_std]
 #![no_main]
 
-mod cbor;
-mod gate;
-mod kernel;
 mod nvme;
 
 use core::panic::PanicInfo;
+use verbs::{gate, kernel};
 
 /// Lo que deja si su propia direccion no tiene sentido. Distinguirlo importa:
 /// significa que el acuerdo de entrada cambio, y eso no se ve como una falla — se

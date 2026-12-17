@@ -36,7 +36,39 @@ if [ -d kernel-core/src ]; then
     fi
 fi
 
+# --- Y nada de afuera adentro del kernel (regla 5) ---------------------------
+# Las bibliotecas externas son de `payload/` (D31). Que no se cuelen al kernel por
+# un crate compartido no se ve leyendo su Cargo.toml: hay que mirar lo que
+# `Cargo.lock` dice que arrastra cada uno. Lo de afuera trae `source`, lo propio no.
+# El blob entra en la lista porque no puede tener GOT, y `verbs` porque va adentro.
+if ! python3 - <<'PY'
+import sys, tomllib
+with open("Cargo.lock", "rb") as f:
+    packages = tomllib.load(f)["package"]
+outside = {p["name"] for p in packages if "source" in p}
+needs = {p["name"]: [d.split()[0] for d in p.get("dependencies", [])]
+         for p in packages if "source" not in p}
+failed = False
+for crate in ("kernel-core", "boot-uefi", "kernel-x86_64", "kernel-aarch64", "verbs", "blob"):
+    pending, seen = [crate], set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name in outside:
+            print(f"FALLA: {crate} arrastra una dependencia de afuera: {name}")
+            failed = True
+            continue
+        pending += needs[name]
+sys.exit(failed)
+PY
+then
+    failed=1
+fi
+
 if [ "$failed" -ne 0 ]; then
     exit 1
 fi
-echo "OK: los crates portables no dependen ni de una arquitectura ni de como se arranco"
+echo "OK: los crates portables no dependen ni de una arquitectura ni de como se arranco,"
+echo "    y el kernel no arrastra nada de afuera"

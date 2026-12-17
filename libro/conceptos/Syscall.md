@@ -95,7 +95,7 @@ Y un contraste que aclara todo el concepto: **el blob usa dos ventanillas distin
 
 Son dos puertas y no un registro que las distinga por dos razones: el código que vuelve ya usa el primer registro para su resultado, y dos puertas con dos significados **se leen**. Los bytes de las dos los publica `describe {what:["exec"]}`, así que el agente no los tiene horneados (D3, P4).
 
-Al entrar, el blob recibe en el primer registro de argumento **su propia dirección, y nada más** (`blob/src/main.rs:80#pub extern "win64" fn blob_entry`). Con eso alcanza: todo lo demás lo pide por la puerta de servicio, y adentro es el mismo `dispatch` de los once verbos con un origen más.
+Al entrar, el blob recibe en el primer registro de argumento **su propia dirección, y nada más** (`blob/src/main.rs:78#pub extern "win64" fn blob_entry`). Con eso alcanza: todo lo demás lo pide por la puerta de servicio, y adentro es el mismo `dispatch` de los once verbos con un origen más.
 
 ## Cómo se ve roto
 

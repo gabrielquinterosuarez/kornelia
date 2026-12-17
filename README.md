@@ -112,6 +112,15 @@ para las dos arquitecturas. Adentro tiene un cargador NVMe completo, así que
 el bus, encuentra el controlador por su clase, lo resetea, le arma las colas, le
 declara el DMA, comprueba la suma y salta.
 
+### Y el programa que va a atender por red (D31)
+
+`payload/` también sale a binario plano, pero **puede llevar bibliotecas**: se
+corrige sus propias direcciones al arrancar. Por ahora es el cimiento — trae el
+cifrado de WireGuard, se comprueba contra los vectores de los estándares y dice
+cómo le fue. Se compila una sola vez: las claves y la red se escriben después, en
+un hueco fijo del archivo, sin recompilar. El mismo archivo sirve grabado en el
+disco o como `blob.bin`.
+
 ## Requisitos
 
 ```bash
@@ -119,8 +128,8 @@ rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
 sudo apt install qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64
 ```
 
-Para compilar `blob/` hacen falta además los dos targets de bare-metal, pero no
-hay que instalarlos a mano: `build-blob.sh` los agrega solo. **No** están en
+Para compilar `blob/` y `payload/` hacen falta además los dos targets de bare-metal,
+pero no hay que instalarlos a mano: los scripts los agregan solos. **No** están en
 `rust-toolchain.toml` a propósito — ahí rustup resincroniza el toolchain entero
 en vez de agregar un componente, y en una instalación con un conflicto viejo eso
 deja de compilar todo, no sólo el blob.
@@ -298,6 +307,8 @@ grep -ao '[a-z0-9-]*@[0-9a-f]*' virt.dtb | sort -u
 | `kernel-x86_64/` | Arranque UEFI + UART 16550 en puertos de E/S. |
 | `kernel-aarch64/` | Arranque UEFI + UART PL011 en MMIO. |
 | `blob/` | `blob.bin`: la distribución reemplazable (D20). **No es el kernel** — es código del agente pre-armado, con un cargador NVMe adentro. Sale a binario plano, sin GOT y sin `.bss`. |
+| `payload/` | El programa que va a atender por red con clave (D31). El único con dependencias externas. |
+| `verbs/` | Cómo le pide verbos al kernel lo que corre adentro de la máquina. |
 | `scripts/` | Correr en QEMU, `client.py` para hablarle, y `check.sh`, que es el portón que corre CI. |
 | `docs/DISENO.md` | El documento vivo de diseño. |
 

@@ -31,7 +31,7 @@ líneas. Escribí en español. Los comentarios del código van en español.
 
 ## Decisiones ya tomadas
 
-**30 decisiones (D1–D30) están cerradas en `docs/DISENO.md`, cada una con su
+**31 decisiones (D1–D31) están cerradas en `docs/DISENO.md`, cada una con su
 justificación. No las reabras sin motivo nuevo.** Las más importantes:
 
 - **D1** El agente es externo (cliente), no residente — pero la puerta a residente queda abierta.
@@ -51,6 +51,7 @@ justificación. No las reabras sin motivo nuevo.** Las más importantes:
 - **D28** `listen` es el verbo **once**: el agente arma un buzón en memoria y se lo entrega como segundo canal. Se agregó en vez de esconderlo en un acuerdo implícito — un número redondo no es un principio.
 - **D27** El agente **declara** si su código corre `supervised` (anillo bajo, no puede colgar la máquina) o `raw` (privilegio completo). El kernel ofrece los dos y no elige (P6): `mode` es obligatorio en `exec`, porque un valor por omisión sería el kernel eligiendo. **Solo cubre `exec`:** un handler de `irq.install` corre siempre privilegiado porque el hardware no entrega interrupciones sin privilegio.
 - **D30** El cable **no se puede cerrar**. La autenticación vive en el transporte que escribe el agente o en dónde está enchufado el cable, no en el kernel: cerrarlo cambiaría seguridad por la posibilidad de perder la máquina para siempre.
+- **D31** Quien entra por red se autentica con **WireGuard**, en el programa del agente (`payload/`) y no en el kernel. Sin clave autorizada la red no se abre. El programa se compila una vez y el instalador escribe las claves en un hueco fijo: instalar no es recompilar. Puede vivir en el disco o ser el `blob.bin` mismo, para no pisar el disco de nadie.
 - **D26** El serie va **crudo**: `-serial stdio`, nunca `mon:stdio`. El multiplexor se come el `0x01` como escape y por ahí viaja CBOR. Se sale de QEMU con `Ctrl-C`.
 
 ## Superficie del kernel
@@ -74,7 +75,9 @@ prometía algo que los diez no podían pedir).
 3. **El protocolo no lleva nombres de registros horneados.** x86_64 tiene RAX, ARM64
    tiene X0–X30, RISC-V tiene x0–x31. La máquina informa qué tiene (P4).
 4. **Salida del UART en ASCII puro.** Manda bytes, no texto: los acentos salen rotos.
-5. Sin dependencias externas salvo que haya una razón fuerte. El kernel es `no_std`.
+5. Sin dependencias externas salvo que haya una razón fuerte. El kernel es `no_std`. La única
+   razón hasta ahora es el cifrado, y vive en `payload/` (D31); que no se cuele al kernel lo
+   comprueba `check-boundary.sh`.
 6. **El código y lo que el kernel *dice* van en inglés. El español es para
    explicarle a un humano, no para hablarle a nadie.** Nombres de archivos,
    tipos, campos, funciones, constantes, variables, etiquetas de ensamblador y
@@ -439,13 +442,19 @@ cubría todavía:
 1. **Llevar la red al payload que el blob trae del disco.** Es lo que haría que una
    máquina arranque con red **sin que haya nadie del otro lado del cable**. El disco ya
    está (D19): el blob es un cargador, así que la red va en el payload y no en el blob.
-   El payload que se prueba hoy son unos bytes que dejan `0xc0ffee`; falta uno compilado,
-   y le caben las mismas reglas que al blob (sin GOT, sin `.bss`).
+   **El programa compilado y con bibliotecas ya está** (`payload/`): se relocaliza solo, así
+   que a él **no** le caben las reglas del blob (puede tener GOT y `.bss`). Trae el cifrado
+   comprobado y el hueco para las claves. Falta, en este orden: el driver y la pila de red
+   (`smoltcp`; IPv4 por DHCP o fija, IPv6 por SLAAC o fija), el túnel, y recién al final el
+   protocolo — así nunca queda abierto sin clave.
+
+   Ojo con el cifrado: las bibliotecas eligen solas la versión con registros anchos si el
+   procesador los tiene, y acá no los habilitó nadie. `build-payload.sh` fuerza las portables.
 
    **El driver de la placa es una traducción; el transporte no del todo.** Hoy la
    cabecera de las respuestas la arma el cliente una vez sola, así que el bucle ya sabe a
    quién contestarle. Sin cliente, la máquina tiene que responder ARP y sacar de cada
-   pedido a quién contestarle. Queda por decidir de dónde sale su dirección IP.
+   pedido a quién contestarle.
 2. **Correrlo en una máquina de verdad.** Todo lo que dice este archivo está comprobado en
    QEMU y nada en silicio. Lo que se sabía que iba a fallar está arreglado; falta lo que
    no se sabe.

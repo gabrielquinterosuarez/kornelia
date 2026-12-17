@@ -46,6 +46,14 @@ No es el kernel (D4): usa sólo los once verbos.
 - Se puede **cancelar desde el cable** en los primeros dos segundos, que es lo
   que hace que un blob roto no deje la máquina inútil en cada arranque.
 
+### El programa de red (D31), empezado
+
+- `payload/` puede **llevar bibliotecas adentro**: se corrige las direcciones solo al
+  arrancar. Era lo que impedía poner ahí el cifrado.
+- Sirve igual desde el disco o como `blob.bin`, así que instalar no obliga a pisar el
+  disco de la máquina.
+- Se configura **sin recompilar**: las claves van a un hueco fijo del archivo.
+
 ### Antes de mostrarlo
 
 - **Se auditó todo el código** y se arregló lo que salió: sesenta cosas, en

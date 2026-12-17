@@ -98,10 +98,11 @@ else
 fi
 
 # --- 4. Tests del nucleo portable -------------------------------------------
-# Solo kernel-core: los crates de arquitectura son binarios bare-metal y no se
+# kernel-core, y la logica de `payload/`, que vive aparte para eso. Los crates de arquitectura son binarios bare-metal y no se
 # pueden correr en la maquina de desarrollo.
 step "tests del nucleo portable"
 cargo test -p kernel-core || bad "tests"
+cargo test --locked -p payload --lib || bad "tests de payload"
 
 # --- 5. Las dos arquitecturas compilan (D22) --------------------------------
 for arch in x86_64 aarch64; do
@@ -484,6 +485,43 @@ else
         [ "$n" -le 1 ] || bad "$arch: el blob dejo $n reclamos sin devolver"
     done
 
+    # --- El programa con bibliotecas adentro (D31) ---------------------------
+    #
+    # Por los dos caminos, porque entra distinto en cada uno: al del disco lo llama
+    # el blob, al otro lo salta el kernel. Y cada uno deja otro valor:
+    #   0x5011d0  todo lo que lleva adentro da bien, y nadie lo configuro
+    #   0x5011d1  lo mismo, y ve lo que se escribio **despues** de compilarlo
+    # El segundo es lo que hace posible un instalador que no recompila nada.
+    step "un programa con bibliotecas corre desde el disco y como blob (D31)"
+    for arch in x86_64 aarch64; do
+        if ! ./scripts/build-payload.sh "$arch" >/dev/null 2>&1; then
+            bad "$arch: no se pudo compilar payload/"
+            { ./scripts/build-payload.sh "$arch" 2>&1 || true; } | tail -n 15
+            continue
+        fi
+        ./scripts/client.py --arch "$arch" --program "target/payload-$arch.bin" \
+            --write-payload "$payload_dir/$arch-program.bin" >/dev/null
+        # En un disco aparte: el de siempre queda de una corrida a la otra, y lo que
+        # se grabe aca se lo encontraria la prueba que venga despues.
+        DISK="$tmp/$arch-program.img" \
+            BLOB="target/blob-$arch.bin" PAYLOAD="$payload_dir/$arch-program.bin" \
+            run "$arch-programa-disco" 240 --arch "$arch" --what claims
+        if ! grep -qE "the blob returned, leaving 0x5011d0[[:space:]]*$" <<<"$output"; then
+            bad "$arch: el programa no anduvo desde el disco"
+            hint "blob|faulted|leaving" 4
+        fi
+
+        ./scripts/fill-settings.py "target/payload-$arch.bin" "$tmp/$arch-filled.bin" \
+            --text prueba || bad "$arch: no se pudo escribir la configuracion"
+        BLOB="$tmp/$arch-filled.bin" \
+            run "$arch-programa-blob" 240 --arch "$arch" --what claims
+        if ! grep -qE "the blob returned, leaving 0x5011d1[[:space:]]*$" <<<"$output"; then
+            bad "$arch: el programa no anduvo como blob, o no vio su configuracion"
+            hint "blob|faulted|leaving" 4
+        fi
+        grep -qFe "ok=True" <<<"$output" || bad "$arch: no contesta despues del programa"
+    done
+
     step "el blob se carga, le habla al kernel y se puede cancelar"
     blob_dir=$tmp/blob
     mkdir -p "$blob_dir"
@@ -572,7 +610,11 @@ if [ "${SKIP_QEMU:-0}" != "1" ] && command -v python3 >/dev/null; then
     closed "dma: ok" || bad "x86_64 con un IOMMU de tres niveles no hace DMA"
     # Y uno de ARM que solo traduce en etapa 1, que es como lo arma el QEMU de CI: el
     # kernel exigia la otra, y sin eso no hay disco ni red.
-    odd aarch64-smmu-stage1 --arch aarch64 --qemu "-machine type=virt-8.2" --dma --nvme --msi
+    #
+    # El disco se graba aca: antes se leia lo que hubiera dejado la prueba anterior,
+    # y el dia que otra dejo otra cosa, parecio que fallaba el SMMU.
+    ./scripts/client.py --arch aarch64 --write-payload "$payload_dir/stage1.bin" >/dev/null
+    PAYLOAD="$payload_dir/stage1.bin" odd aarch64-smmu-stage1 --arch aarch64 --qemu "-machine type=virt-8.2" --dma --nvme --msi
     for expected in "dma: ok" "nvme: ok" "msi: ok"; do
         closed "$expected" || { bad "aarch64 con un SMMU de etapa 1 no cierra: $expected"; hint "FALLA:" 6; }
     done
@@ -639,7 +681,7 @@ if [ "${SKIP_QEMU:-0}" != "1" ] && command -v python3 >/dev/null; then
     # Dos raices de bus con un SMMU en cada una, y el disco en la segunda.
     if qemu-system-aarch64 -device help 2>&1 | grep -q '"arm-smmuv3"'; then
         step "aarch64 con dos SMMU"
-        SMMUS=2 run aarch64-dos-smmu 300 --arch aarch64 --smp 4 --what iommu --dma --msi --nvme
+        PAYLOAD="$payload_dir/stage1.bin" SMMUS=2 run aarch64-dos-smmu 300 --arch aarch64 --smp 4 --what iommu --dma --msi --nvme
         need aarch64-dos-smmu "dma: ok" "msi: ok" "nvme: ok"
         grep -qFe "on, all 2 of them" <<<"$output" || bad "aarch64 no prende los dos SMMU"
         SMMUS=2 BLOB=target/blob-aarch64.bin PAYLOAD="$payload_dir/aarch64-blobload.bin" \

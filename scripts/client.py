@@ -5874,6 +5874,8 @@ def main():
                     help="que el codigo lo ejecute el silicio de verdad, no la emulacion")
     ap.add_argument("--write-payload", metavar="RUTA",
                     help="escribe un payload de prueba para el disco y sale")
+    ap.add_argument("--program", metavar="RUTA",
+                    help="con --write-payload: que grabar, en vez del programa de prueba")
     ap.add_argument("--persist-check", action="store_true",
                     help="comprueba lo grabado por una corrida anterior, sin grabar")
     ap.add_argument("--persist", action="store_true",
@@ -5946,6 +5948,9 @@ def main():
         # `exec`, que deja 0xc0ffee y vuelve. Asi, cuando el cargador salta, se
         # puede comprobar desde afuera que corrio lo que estaba en el disco.
         body = PROGRAMS[args.arch]["ok"]
+        if args.program:
+            with open(args.program, "rb") as f:
+                body = f.read()
         with open(args.write_payload, "wb") as f:
             f.write(payload_image(body=body))
         print(f"payload de prueba para {args.arch}: {args.write_payload}"

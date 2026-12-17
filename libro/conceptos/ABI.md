@@ -133,9 +133,9 @@ Y mirá los dos valores de la tabla de arriba: `&[2, 3]` en x86_64 y `&[0, 1]` e
 
 El blob (D18) es código del agente compilado para **bare-metal**, no para UEFI, y tiene que llamar a un kernel compilado para UEFI. O sea: dos ABI distintas tocándose. El proyecto lo resuelve nombrando la convención a mano, y el comentario del código dice justo lo de esta nota:
 
-- La entrada del blob en x86_64 declara `extern "win64"` y no `extern "C"` (`blob/src/main.rs:80#pub extern "win64" fn blob_entry`), porque el kernel le deja la dirección de carga en `rcx`; un `extern "C"` de bare-metal la buscaría en `rdi` y leería basura.
-- En aarch64 no hace falta nada de eso: hay **una sola** ABI de C y los argumentos ya van en `X0`–`X7` (`blob/src/main.rs:88#pub extern "C" fn blob_entry`). Todo este párrafo es un problema de x86_64.
-- Y al pedirle un verbo al kernel por la ventanilla, los cuatro argumentos se ponen en registros **a mano**, con `asm!`, en vez de dejar que el compilador los acomode (`blob/src/gate.rs:30#pub unsafe fn service`). No es paranoia: es que el compilador del blob acomoda según *su* target, y el que va a leerlos es de otro.
+- La entrada del blob en x86_64 declara `extern "win64"` y no `extern "C"` (`blob/src/main.rs:78#pub extern "win64" fn blob_entry`), porque el kernel le deja la dirección de carga en `rcx`; un `extern "C"` de bare-metal la buscaría en `rdi` y leería basura.
+- En aarch64 no hace falta nada de eso: hay **una sola** ABI de C y los argumentos ya van en `X0`–`X7` (`blob/src/main.rs:86#pub extern "C" fn blob_entry`). Todo este párrafo es un problema de x86_64.
+- Y al pedirle un verbo al kernel por la ventanilla, los cuatro argumentos se ponen en registros **a mano**, con `asm!`, en vez de dejar que el compilador los acomode (`verbs/src/gate.rs:30#pub unsafe fn service`). No es paranoia: es que el compilador del blob acomoda según *su* target, y el que va a leerlos es de otro.
 
 #### Qué se quitó
 

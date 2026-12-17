@@ -27,7 +27,7 @@
 //!
 //! Los numeros salen de la especificacion NVMe 1.4, que es publica.
 
-use crate::kernel::{Claim, Session};
+use verbs::kernel::{Claim, Session};
 
 // Registros del controlador, dentro de su ventana de memoria.
 const CAP: u64 = 0x00; // que sabe hacer (64 bits)

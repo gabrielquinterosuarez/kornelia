@@ -13,6 +13,11 @@ Se recorren los segmentos de carga y no las secciones a proposito: un segmento
 es justamente "esto va a memoria tal cual", que es la pregunta que hay que
 contestar. Y se comprueba que empiecen en cero y sean contiguos, porque el
 kernel no relocaliza nada — copia y salta.
+
+Con `--program` se arma el otro binario, el de `payload/`: ese se corrige las
+direcciones solo al arrancar y necesita sus variables en cero, asi que los ceros
+se escriben en el archivo y se comprueba que las correcciones sean de la unica
+clase que `payload/src/start.rs` sabe hacer.
 """
 import struct
 import sys
@@ -21,8 +26,42 @@ PT_LOAD = 1
 # Los dos que puede haber, para poder decir cual vino si no es el que se espera.
 MACHINES = {0x3E: "x86_64", 0xB7: "aarch64"}
 
+SHT_RELA = 4
+# "La base, mas este numero": la unica correccion que no necesita buscar nada en
+# ningun lado. Cada arquitectura la numera a su manera.
+RELATIVE = {0x3E: 8, 0xB7: 1027}
 
-def flatten(path):
+
+def check_relocations(path, data, machine, image_bytes):
+    """Que todo lo que hay que corregir al arrancar sea de la clase simple.
+
+    Una de otra clase quiere decir que el programa usa algo que no lleva adentro.
+    Corregida como si fuera simple daria una direccion cualquiera, y eso no falla
+    al arrancar: falla el dia que se usa.
+    """
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    total = 0
+    for i in range(shnum):
+        at = shoff + i * shentsize
+        sh_type, = struct.unpack_from("<I", data, at + 4)
+        if sh_type != SHT_RELA:
+            continue
+        offset, size = struct.unpack_from("<QQ", data, at + 0x18)
+        for r in range(offset, offset + size, 24):
+            where, info = struct.unpack_from("<QQ", data, r)
+            kind = info & 0xFFFFFFFF
+            if kind != RELATIVE[machine]:
+                raise SystemExit(
+                    f"{path}: en {where:#x} hay una correccion de tipo {kind}, y al"
+                    f" arrancar solo se saben hacer las de tipo {RELATIVE[machine]}")
+            if where % 8 or where + 8 > image_bytes:
+                raise SystemExit(f"{path}: hay que corregir {where:#x}, que no se puede")
+            total += 1
+    return total
+
+
+def flatten(path, program=False):
     with open(path, "rb") as f:
         data = f.read()
 
@@ -66,21 +105,28 @@ def flatten(path):
         image += data[p_offset:p_offset + p_filesz]
         # Un segmento que ocupa mas en memoria que en el archivo es `.bss`, y en
         # un binario plano eso es basura: nadie escribe esos ceros.
-        if p_memsz != p_filesz:
+        if p_memsz != p_filesz and program:
+            image += bytes(p_memsz - p_filesz)
+        elif p_memsz != p_filesz:
             raise SystemExit(
                 f"{path}: el segmento {i} tiene {p_memsz - p_filesz} bytes sin"
                 f" respaldo en el archivo (.bss). Sacá el `static` mutable.")
 
     if not image:
         raise SystemExit(f"{path}: no hay nada que cargar")
+    if program:
+        check_relocations(path, data, machine, len(image))
     return bytes(image), MACHINES.get(machine, f"maquina {machine:#x}")
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit("uso: flatten-elf.py <elf> <salida.bin>")
-    image, arch = flatten(sys.argv[1])
-    with open(sys.argv[2], "wb") as f:
+    args = sys.argv[1:]
+    program = "--program" in args
+    args = [a for a in args if a != "--program"]
+    if len(args) != 2:
+        raise SystemExit("uso: flatten-elf.py [--program] <elf> <salida.bin>")
+    image, arch = flatten(args[0], program)
+    with open(args[1], "wb") as f:
         f.write(image)
 
 
