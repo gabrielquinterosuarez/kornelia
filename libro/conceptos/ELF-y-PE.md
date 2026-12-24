@@ -118,7 +118,7 @@ $ file target/aarch64-unknown-uefi/release/kernel.efi
 PE32+ executable for EFI (application), ARM64, 4 sections
 ```
 
-No es una rareza: **UEFI carga PE**, porque el estándar lo dice, y por eso el archivo se llama `.efi` y va a `EFI/BOOT/BOOTX64.EFI` (`scripts/run-x86_64.sh:24#BOOTX64.EFI`) o `BOOTAA64.EFI` (`scripts/run-aarch64.sh:24#BOOTAA64.EFI`). Ver [[Firmware]].
+No es una rareza: **UEFI carga PE**, porque el estándar lo dice, y por eso el archivo se llama `.efi` y va a `EFI/BOOT/BOOTX64.EFI` (`scripts/run-x86_64.sh:28#BOOTX64.EFI`) o `BOOTAA64.EFI` (`scripts/run-aarch64.sh:28#BOOTAA64.EFI`). Ver [[Firmware]].
 
 > [!danger] Y de ahí sale uno de los bugs más caros del proyecto
 > El target es `x86_64-unknown-uefi`, y ese target **no trae solo el formato: trae la ABI de Windows**. `extern "C"` ahí pasa los argumentos por **RCX, RDX, R8, R9** —no RDI y RSI— y además exige que quien llama reserve **32 bytes de pila vacía** antes de la llamada. El síntoma no se parece a la causa: una llamada del blob entraba **a la función correcta** y veía **punteros nulos**. Los cuatro argumentos estaban ahí, en otros cuatro registros. La moraleja: **la convención de llamada la pone el target, no el silicio.** Saber que la máquina es x86_64 no alcanza para saber por dónde pasan los argumentos.

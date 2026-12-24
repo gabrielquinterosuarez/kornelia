@@ -31,7 +31,7 @@ líneas. Escribí en español. Los comentarios del código van en español.
 
 ## Decisiones ya tomadas
 
-**32 decisiones (D1–D32) están cerradas en `docs/DISENO.md`, cada una con su
+**33 decisiones (D1–D33) están cerradas en `docs/DISENO.md`, cada una con su
 justificación. No las reabras sin motivo nuevo.** Las más importantes:
 
 - **D1** El agente es externo (cliente), no residente — pero la puerta a residente queda abierta.
@@ -53,6 +53,7 @@ justificación. No las reabras sin motivo nuevo.** Las más importantes:
 - **D30** El cable **no se puede cerrar**. La autenticación vive en el transporte que escribe el agente o en dónde está enchufado el cable, no en el kernel: cerrarlo cambiaría seguridad por la posibilidad de perder la máquina para siempre.
 - **D31** Quien entra por red se autentica con **WireGuard**, en el programa del agente (`payload/`) y no en el kernel. Sin clave autorizada la red no se abre. El programa se compila una vez y el instalador escribe las claves en un hueco fijo: instalar no es recompilar. Puede vivir en el disco o ser el `blob.bin` mismo, para no pisar el disco de nadie.
 - **D32** El azar se le pide al firmware en la ventana de D25 y `describe {what:["randomness"]}` lo entrega **una sola vez**. Sin azar del firmware ni del procesador, la red de D31 no se abre.
+- **D33** Los drivers de red son los de **iPXE sin modificar** (GPL, en `drivers/`), en un paquete pegado atrás del programa; se carga sólo el de la placa que hay. El que falló en las pruebas no va, y si ninguno sirve el programa dice qué placa es.
 - **D26** El serie va **crudo**: `-serial stdio`, nunca `mon:stdio`. El multiplexor se come el `0x01` como escape y por ahí viaja CBOR. Se sale de QEMU con `Ctrl-C`.
 
 ## Superficie del kernel

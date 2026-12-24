@@ -8,28 +8,50 @@
 //! **Despues ya no se puede pedir nada.** La ventanilla por la que se le piden verbos al
 //! kernel se cierra cuando esto termina, asi que la copia tiene que tener todo.
 
-use crate::{e1000, heap, resident, start, status};
+use crate::{driver, heap, resident, start, status};
+use payload::drivers::Pack;
 use payload::random::Random;
 use payload::settings::Door;
 use verbs::kernel::Channel;
 use verbs::{kernel, pcie};
 
 /// Que fue lo que no se pudo. Es lo que se ve desde afuera.
-#[repr(u64)]
 pub enum Failed {
-    NoClock = 0xBAE1,
-    NoPcie = 0xBAE2,
-    /// No hay ninguna placa de las que sabe manejar.
-    NoCard = 0xBAE3,
+    NoClock,
+    NoPcie,
+    /// No hay ninguna placa que alguno de los drivers maneje. Si hay otra, dice cual: es lo
+    /// que hace falta para saber que driver falta.
+    NoCard(u32),
     /// Todos los nucleos estan ocupados, o hay uno solo.
-    NoCore = 0xBAE4,
-    NoMemory = 0xBAE5,
+    NoCore,
+    NoMemory,
     /// El IOMMU no dejo declarar la memoria de la placa.
-    NoPermission = 0xBAE6,
+    NoPermission,
+    NotCopied,
+    NotStarted,
     /// El kernel no adopto el buzon.
-    NoMailbox = 0xBAE9,
-    NotCopied = 0xBAE7,
-    NotStarted = 0xBAE8,
+    NoMailbox,
+    /// El programa vino sin el paquete de drivers, o esta roto.
+    NoDrivers,
+}
+
+impl Failed {
+    pub fn code(&self) -> u64 {
+        match *self {
+            Failed::NoClock => 0xBAE1,
+            Failed::NoPcie => 0xBAE2,
+            // El kernel lo muestra en pantalla en hexadecimal, asi que se lee de corrido:
+            // 816810ecbae3 es la placa 10ec:8168.
+            Failed::NoCard(model) => (model as u64) << 16 | 0xBAE3,
+            Failed::NoCore => 0xBAE4,
+            Failed::NoMemory => 0xBAE5,
+            Failed::NoPermission => 0xBAE6,
+            Failed::NotCopied => 0xBAE7,
+            Failed::NotStarted => 0xBAE8,
+            Failed::NoMailbox => 0xBAE9,
+            Failed::NoDrivers => 0xBAEA,
+        }
+    }
 }
 
 const PAGE: u64 = 4096;
@@ -45,16 +67,49 @@ pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
         // DHCP y los vecinos son plazos: sin tiempo no hay red.
         return Err(Failed::NoClock);
     }
+    // Los drivers van pegados atras del programa, en la pagina siguiente. Cuanto miden lo
+    // dice la cabecera.
+    let image = start::image_bytes();
+    let pack_at = (base + image.next_multiple_of(PAGE)) as *const u8;
+    // SAFETY: `build-payload.sh` siempre pega un paquete, y si no fuera asi ahi hay memoria
+    // de este mismo reclamo, que no va a tener la marca.
+    let pack = unsafe {
+        let header = core::slice::from_raw_parts(pack_at, 24);
+        let bytes = Pack::bytes_at(header).ok_or(Failed::NoDrivers)?;
+        Pack::read(core::slice::from_raw_parts(pack_at, bytes)).ok_or(Failed::NoDrivers)?
+    };
+
     let bus = k.pcie().ok_or(Failed::NoPcie)?;
-    let wanted = pcie::Wanted { class: e1000::CLASS, models: e1000::MODELS };
-    let card = pcie::find(&mut k, &bus, &wanted).ok_or(Failed::NoCard)?;
+    let wanted = pcie::Wanted { class: driver::CLASS, models: pack.cards() };
+    let Some(card) = pcie::find(&mut k, &bus, &wanted) else {
+        let any = pcie::Wanted { class: driver::CLASS, models: &[] };
+        let other = pcie::find(&mut k, &bus, &any).map_or(0, |found| found.model);
+        return Err(Failed::NoCard(other));
+    };
+    let chosen = pack.for_card(card.model).ok_or(Failed::NoCard(card.model))?;
     let core = k.claim_core().ok_or(Failed::NoCore)?;
     // Lo que se reclama de aca en mas no se devuelve si algo falla: queda a la vista en
     // `describe claims`, que es mejor pista que nada.
-    k.claim_at(card.window, e1000::WINDOW).ok_or(Failed::NoCard)?;
+    let config = k.claim_at(card.config, PAGE).ok_or(Failed::NoCard(card.model))?;
+    let windows = pcie::windows(&mut k, config.handle).ok_or(Failed::NoCard(card.model))?;
+    let mut bar_bytes = [0; 6];
+    for (window, bytes) in windows.iter().zip(&mut bar_bytes) {
+        *bytes = window.bytes;
+        if window.ports || window.start == 0 || window.bytes == 0 {
+            continue;
+        }
+        // De a paginas enteras. Dos ventanas chicas pueden caer en la misma, y ahi la
+        // segunda ya esta: por eso que una no se pueda no es una falla.
+        let from = window.start & !(PAGE - 1);
+        let to = (window.start + window.bytes).next_multiple_of(PAGE);
+        let _ = k.claim_at(from, to - from);
+    }
 
-    let shared_bytes = (size_of::<e1000::Shared>() as u64).next_multiple_of(PAGE);
-    let shared = k.claim_private(shared_bytes, PAGE).ok_or(Failed::NoMemory)?;
+    // Debajo de los 4 GiB si se puede: hay placas que no saben nombrar mas arriba.
+    let shared = match k.claim_private_below(driver::SHARED, PAGE, 1 << 32) {
+        Some(claim) => claim,
+        None => k.claim_private(driver::SHARED, PAGE).ok_or(Failed::NoMemory)?,
+    };
     k.dma_allow(card.bdf, shared.handle).ok_or(Failed::NoPermission)?;
 
     // El buzon por el que se le van a pasar los pedidos al kernel (D28). Se arma con lo que
@@ -74,28 +129,50 @@ pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
     k.listen(mailbox.handle).ok_or(Failed::NoMailbox)?;
 
     // La copia: el programa, y a continuacion lo que cuenta y su lugar de trabajo.
-    let image = start::image_bytes();
     let status_at = image.next_multiple_of(PAGE);
     let room = status_at
         + PAGE
         + (size_of::<resident::Room>() as u64).next_multiple_of(PAGE)
         + heap::BYTES as u64;
+    // Y atras, el driver: como vino, donde va a andar, y su memoria.
+    let driver_at = room.next_multiple_of(PAGE);
+    let driver_bytes = chosen.image.len() as u64;
+    let live_at = driver_at + driver_bytes.next_multiple_of(PAGE);
+    let private_at = live_at + driver_bytes.next_multiple_of(PAGE);
+    let room = private_at + driver::PRIVATE;
     let home = k.claim_private(room, PAGE).ok_or(Failed::NoMemory)?;
 
     // Por el kernel y no copiando a mano: ese lugar es para correr con privilegio, y el
     // que no lo tiene no llega.
-    let mut at = 0;
-    while at < image {
-        let len = (image - at).min(PAGE);
-        // SAFETY: es el propio programa, entero en memoria.
-        let piece = unsafe { core::slice::from_raw_parts((base + at) as *const u8, len as usize) };
-        k.write::<4200>(home.handle, at, piece).ok_or(Failed::NotCopied)?;
-        at += len;
+    // SAFETY: es el propio programa, entero en memoria.
+    let program = unsafe { core::slice::from_raw_parts(base as *const u8, image as usize) };
+    for (to, what) in [(0, program), (driver_at, chosen.image)] {
+        let mut at = to;
+        for piece in what.chunks(PAGE as usize) {
+            k.write::<4200>(home.handle, at, piece).ok_or(Failed::NotCopied)?;
+            at += piece.len() as u64;
+        }
     }
     let mut first: status::Status = unsafe { core::mem::zeroed() };
     first.magic = status::MAGIC;
-    first.window = card.window;
-    first.shared = shared.start;
+    first.model = card.model;
+    first.driver = chosen.name;
+    first.driver_at = home.start + driver_at;
+    first.driver_bytes = driver_bytes;
+    first.driver_live = home.start + live_at;
+    first.card = driver::Card {
+        config: card.config,
+        shared: shared.start,
+        shared_bytes: driver::SHARED,
+        private: home.start + private_at,
+        private_bytes: driver::PRIVATE,
+        hz: k.hz(),
+        bar_bytes,
+        busdevfn: card.bdf as u32,
+        dropped: 0,
+        mac: [0; 6],
+        reserved: [0; 2],
+    };
     first.hz = k.hz();
     first.mailbox = mailbox.start;
     first.capacity = CAPACITY as u64;
@@ -116,7 +193,7 @@ pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
             size_of::<status::Status>(),
         )
     };
-    k.write::<512>(home.handle, status_at, bytes).ok_or(Failed::NotCopied)?;
+    k.write::<1024>(home.handle, status_at, bytes).ok_or(Failed::NotCopied)?;
 
     k.start_on(core, home.handle, start::resident_offset()).ok_or(Failed::NotStarted)?;
     Ok(home.start + status_at)

@@ -18,7 +18,7 @@ pub enum State {
     Running = 2,
     /// Paro porque se lo pidieron.
     Stopped = 3,
-    /// La placa no termino de resetearse, o no tiene direccion propia.
+    /// El driver no pudo con la placa. Con que numero, `card_error`.
     CardBroken = 4,
     /// No hay de donde sacar numeros impredecibles, asi que no se abre (D32).
     NoRandomness = 6,
@@ -57,8 +57,16 @@ pub struct Status {
     /// Sube en cada vuelta: si no se mueve, esta trabado.
     pub turns: u64,
     // Lo que sigue se lo deja `launch.rs` antes de arrancar.
-    pub window: u64,
-    pub shared: u64,
+    /// Que placa es —dispositivo arriba y fabricante abajo— y con que driver.
+    pub model: u32,
+    /// Con que numero dijo el driver que no pudo.
+    pub card_error: i32,
+    pub driver: [u8; 16],
+    /// Donde esta el binario del driver, y donde se lo pone a andar.
+    pub driver_at: u64,
+    pub driver_bytes: u64,
+    pub driver_live: u64,
+    pub card: crate::driver::Card,
     pub hz: u64,
     /// Si `seed` salio de algo impredecible. Cero es que falta, y lo tiene que poner el
     /// procesador.

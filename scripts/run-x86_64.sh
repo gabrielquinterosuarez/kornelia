@@ -17,28 +17,32 @@ if ! command -v cargo >/dev/null; then
 fi
 
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+# WORK=<carpeta> pone en otro lado lo que esta maquina escribe, para que dos iguales
+# puedan correr a la vez.
+WORK=${WORK:-target}
+mkdir -p "$WORK"
 OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 
 cargo build --release -p kernel-x86_64 --target x86_64-unknown-uefi
-rm -rf target/esp-x86_64/EFI/BOOT && mkdir -p target/esp-x86_64/EFI/BOOT
-cp target/x86_64-unknown-uefi/release/kernel.efi target/esp-x86_64/EFI/BOOT/BOOTX64.EFI
+rm -rf $WORK/esp-x86_64/EFI/BOOT && mkdir -p $WORK/esp-x86_64/EFI/BOOT
+cp target/x86_64-unknown-uefi/release/kernel.efi $WORK/esp-x86_64/EFI/BOOT/BOOTX64.EFI
 
 # BLOB=<archivo> lo copia a la particion como `blob.bin`, que es donde el kernel
 # lo busca (D18). Sin esto no hay blob y el arranque lo dice: D20 lo permite
 # explicitamente — el blob es borrable e ignorable.
-rm -f target/esp-x86_64/blob.bin
+rm -f $WORK/esp-x86_64/blob.bin
 if [ -n "${BLOB:-}" ]; then
-    cp -f "$BLOB" target/esp-x86_64/blob.bin
+    cp -f "$BLOB" $WORK/esp-x86_64/blob.bin
 fi
 
 # Las variables UEFI tienen que ser escribibles: copia propia.
-cp -f "$OVMF_VARS" target/OVMF_VARS-x86_64.fd
+cp -f "$OVMF_VARS" $WORK/OVMF_VARS-x86_64.fd
 
 # El disco del que el cargador se trae el payload (D19). Se arma aca y no en el
 # repo: es estado de la maquina de prueba, no fuente.
 # DISK=<ruta> usa otro disco. Sirve para correr dos maquinas a la vez sin que
 # se peleen: QEMU bloquea la imagen, y la segunda no arranca.
-DISK=${DISK:-target/nvme-x86_64.img}
+DISK=${DISK:-$WORK/nvme-x86_64.img}
 if [ ! -f "$DISK" ]; then
     dd if=/dev/zero of="$DISK" bs=1M count=16 status=none
 fi
@@ -162,9 +166,9 @@ exec qemu-system-x86_64 \
     `# probar el camino de vuelta contra un par de verdad en vez de contra` \
     `# nosotros mismos. NETPORT= lo cambia, para correr las dos a la vez.` \
     -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15555}-10.0.2.15:5555}" \
-    -device e1000,netdev=net \
+    -device "${NIC:-e1000},netdev=net" \
     "${RNG_ARGS[@]}" \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
-    -drive if=pflash,format=raw,unit=1,file=target/OVMF_VARS-x86_64.fd \
-    -drive format=raw,file=fat:rw:target/esp-x86_64 \
+    -drive if=pflash,format=raw,unit=1,file=$WORK/OVMF_VARS-x86_64.fd \
+    -drive format=raw,file=fat:rw:$WORK/esp-x86_64 \
     "${SERIAL[@]}" "${QMP_ARGS[@]}" "${DISPLAY_ARGS[@]}" -no-reboot "$@"

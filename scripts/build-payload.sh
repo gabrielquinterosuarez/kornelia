@@ -58,4 +58,13 @@ RUSTFLAGS="-C relocation-model=pic \
     cargo build --release --locked -p payload --bin payload --target "$TARGET"
 
 python3 scripts/flatten-elf.py --program "target/$TARGET/release/payload" "$OUT"
+
+# Y atras, en la pagina siguiente, los drivers de red (D33). Se compilan una vez: solo
+# cambian si cambia `drivers/`.
+PACK=target/drivers-$ARCH.pack
+if [ ! -f "$PACK" ] || [ -n "$(find drivers -newer "$PACK" -type f -not -name '*.pyc' -print -quit)" ]; then
+    python3 drivers/build.py "$ARCH" "$PACK"
+fi
+truncate -s %4096 "$OUT"
+cat "$PACK" >>"$OUT"
 echo "$ARCH: $OUT ($(stat -c%s "$OUT") bytes)"

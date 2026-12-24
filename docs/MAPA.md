@@ -3,13 +3,14 @@
 > Para no tener que reconstruirlo leyendo todo. `docs/DISENO.md` dice **por qué**
 > es así; esto dice **dónde está**.
 
-## Los siete crates
+## Los siete crates, y los drivers
 
 | Crate | Qué es | Regla |
 |---|---|---|
 | `blob/` | `blob.bin`: la distribución reemplazable de D19/D20. **No es el kernel** — es código del agente pre-armado, y sólo puede pedirle cosas a la máquina por los once verbos. | Sale a **binario plano**, no a un ejecutable: sin GOT y sin `.bss`, con la entrada en el byte cero. Lo comprueba `blob/blob.ld`. |
 | `payload/` | El programa que va a atender por red (D31). **Tampoco es el kernel.** | Binario plano también, pero **con** GOT y `.bss`: se corrige las direcciones solo al arrancar (`start.rs`), y por eso puede llevar bibliotecas. Es el único que tiene dependencias externas. |
 | `verbs/` | Cómo le pide verbos al kernel el código que corre adentro. Lo usan `blob/` y `payload/`. | Sin dependencias: termina adentro del blob. |
+| `drivers/` | Los drivers de red, en C: los de iPXE sin tocar (`ipxe/`) y la capa que los sostiene (`shim/`) (D33). | **GPL.** No es un crate: lo compila `drivers/build.py` con `clang`, y sale un paquete que va pegado atrás de `payload/`. |
 | `kernel-core/` | Todo lo portable: protocolo, reclamos, faults, mapa de memoria, ACPI y device tree. | **Cero `asm!`, cero `target_arch`, y no puede nombrar a `boot-uefi`** (D23/D24). |
 | `boot-uefi/` | Cómo se le pide la máquina al firmware. Compartido por las dos arquitecturas. | Sin `asm!`: UEFI no varía por arquitectura. |
 | `kernel-x86_64/` | Lo que solo existe en x86: GDT, IDT, APIC, VT-d, trampolín de arranque. | |
@@ -36,7 +37,7 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 | El reloj | `clock` en el `main.rs` de cada arquitectura. En x86 incluye la calibración contra el contador de ACPI. |
 | Lo que va adentro del blob | `blob/src/main.rs` (qué hace) + `blob/src/nvme.rs` (el driver de disco) + `verbs/src/kernel.rs` (cómo le pide verbos) + `verbs/src/pcie.rs` (encontrar un aparato) + `verbs/src/gate.rs` (las dos puertas) + `blob/blob.ld` (cómo se arma). Se compila con `./scripts/build-blob.sh <arch>`. |
 | El azar del firmware (D32) | `boot-uefi/src/lib.rs::find_randomness` (pedirlo) + `kernel-core/src/randomness.rs` (entregarlo una vez). |
-| El programa de red (D31) | `payload/src/main.rs` (qué hace) + `start.rs` (las dos entradas, y cómo se corrige) + `launch.rs` (pide todo y deja una copia en un núcleo propio) + `resident.rs` (la copia que atiende) + `e1000.rs` (la placa) + `net.rs` (direcciones y puerto) + `tunnel.rs` (WireGuard) + `inside.rs` (la red de adentro del túnel, y TCP) + `relay.rs` (entre la conversación y el buzón) + `mailbox.rs` (el buzón de `listen`, del lado del agente) + `random.rs` y `entropy.rs` (el azar, D32) + `heap.rs` + `filter.rs` (lo que no se le pasa a la pila de red) + `status.rs` (lo que cuenta de sí mismo) + `settings.rs` (el hueco que llena el instalador) + `selftest.rs` + `payload.ld`. Lo que no toca la máquina se prueba con `cargo test -p payload --lib`. Se compila con `./scripts/build-payload.sh <arch>` y se configura, sin recompilar, con `./scripts/fill-settings.py`. |
+| El programa de red (D31) | `payload/src/main.rs` (qué hace) + `start.rs` (las dos entradas, y cómo se corrige) + `launch.rs` (pide todo y deja una copia en un núcleo propio) + `resident.rs` (la copia que atiende) + `driver.rs` (cargar el driver de la placa) + `drivers.rs` (elegirlo del paquete) + `net.rs` (direcciones y puerto) + `tunnel.rs` (WireGuard) + `inside.rs` (la red de adentro del túnel, y TCP) + `relay.rs` (entre la conversación y el buzón) + `mailbox.rs` (el buzón de `listen`, del lado del agente) + `random.rs` y `entropy.rs` (el azar, D32) + `heap.rs` + `filter.rs` (lo que no se le pasa a la pila de red) + `status.rs` (lo que cuenta de sí mismo) + `settings.rs` (el hueco que llena el instalador) + `selftest.rs` + `payload.ld`. Lo que no toca la máquina se prueba con `cargo test -p payload --lib`. Se compila con `./scripts/build-payload.sh <arch>` y se configura, sin recompilar, con `./scripts/fill-settings.py`. |
 | El blob de arranque | `boot-uefi/src/lib.rs::load_blob` (traerlo del disco) + `kernel-core/src/lib.rs::run_blob` (ventana de rescate y ejecución) + `protocol.rs::open_blob_gate` (con qué le pide cosas al kernel). |
 | Un driver del agente (NVMe, red) | `scripts/client.py`. **No son del kernel** (D4): usan sólo los once verbos y viven del lado del cliente. Buscar la clase `Nvme` o la clase `E1000`. |
 | El transporte de D5 | `scripts/client.py`: `transport_program` (el bucle, en código máquina) y la clase `Asm` que lo ensambla. El buzón que usa es `kernel-core/src/channel.rs`. |

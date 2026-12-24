@@ -374,7 +374,11 @@ Doble MIT ([LICENSE-MIT](LICENSE-MIT)) o Apache-2.0
 ([LICENSE-APACHE](LICENSE-APACHE)), a elección — que es la convención del
 ecosistema Rust.
 
-Nada de este código sale de Linux, y no por descuido: Linux es GPLv2, pero sobre
+**Menos `drivers/`, que es GPL**: son los drivers de red de iPXE. El programa que
+atiende por red los lleva adentro, así que ese archivo, ya armado, se distribuye bajo
+la GPL. El kernel no lleva nada de ahí. Ver [`drivers/README.md`](drivers/README.md).
+
+Nada del kernel sale de Linux, y no por descuido: Linux es GPLv2, pero sobre
 todo sus drivers están tejidos con su propia infraestructura. Acá un driver
 tiene que hablar los once verbos —`mem.claim`, `dma.allow`, `irq.install`— y eso
 no lo hace ningún driver existente. Las especificaciones (NVMe, virtio) son

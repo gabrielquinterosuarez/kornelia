@@ -17,21 +17,25 @@ if ! command -v cargo >/dev/null; then
 fi
 
 AAVMF_CODE=${AAVMF_CODE:-/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd}
+# WORK=<carpeta> pone en otro lado lo que esta maquina escribe, para que dos iguales
+# puedan correr a la vez.
+WORK=${WORK:-target}
+mkdir -p "$WORK"
 AAVMF_VARS=${AAVMF_VARS:-/usr/share/AAVMF/AAVMF_VARS.fd}
 
 cargo build --release -p kernel-aarch64 --target aarch64-unknown-uefi
-rm -rf target/esp-aarch64/EFI/BOOT && mkdir -p target/esp-aarch64/EFI/BOOT
-cp target/aarch64-unknown-uefi/release/kernel.efi target/esp-aarch64/EFI/BOOT/BOOTAA64.EFI
+rm -rf $WORK/esp-aarch64/EFI/BOOT && mkdir -p $WORK/esp-aarch64/EFI/BOOT
+cp target/aarch64-unknown-uefi/release/kernel.efi $WORK/esp-aarch64/EFI/BOOT/BOOTAA64.EFI
 
 # BLOB=<archivo> lo copia a la particion como `blob.bin`, que es donde el kernel
 # lo busca (D18). Sin esto no hay blob y el arranque lo dice: D20 lo permite
 # explicitamente — el blob es borrable e ignorable.
-rm -f target/esp-aarch64/blob.bin
+rm -f $WORK/esp-aarch64/blob.bin
 if [ -n "${BLOB:-}" ]; then
-    cp -f "$BLOB" target/esp-aarch64/blob.bin
+    cp -f "$BLOB" $WORK/esp-aarch64/blob.bin
 fi
 
-cp -f "$AAVMF_VARS" target/AAVMF_VARS-aarch64.fd
+cp -f "$AAVMF_VARS" $WORK/AAVMF_VARS-aarch64.fd
 
 # NO_ACPI=1 arranca la maquina **sin tablas de ACPI**, y entonces el firmware le
 # pasa al kernel un device tree en su lugar. Es la unica forma de ejercitar el
@@ -62,7 +66,7 @@ fi
 # repo: es estado de la maquina de prueba, no fuente.
 # DISK=<ruta> usa otro disco. Sirve para correr dos maquinas a la vez sin que
 # se peleen: QEMU bloquea la imagen, y la segunda no arranca.
-DISK=${DISK:-target/nvme-aarch64.img}
+DISK=${DISK:-$WORK/nvme-aarch64.img}
 if [ ! -f "$DISK" ]; then
     dd if=/dev/zero of="$DISK" bs=1M count=16 status=none
 fi
@@ -167,7 +171,7 @@ exec qemu-system-aarch64 \
     `#` \
     `# Todo lo que sigue dice en que bus va: con dos raices, QEMU elige la otra.` \
     -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15556}-10.0.2.15:5555}" \
-    -device e1000,netdev=net,bus=pcie.0 \
+    -device "${NIC:-e1000},netdev=net,bus=pcie.0" \
     `# Una pantalla. La maquina 'virt' no trae ninguna por omision —a diferencia` \
     `# de q35, que trae VGA— asi que sin esto el firmware no informa framebuffer` \
     `# y el kernel se queda sin su segundo cable (D5).` \
@@ -178,7 +182,7 @@ exec qemu-system-aarch64 \
     -device ramfb \
     "${RNG_ARGS[@]}" \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$AAVMF_CODE" \
-    -drive if=pflash,format=raw,unit=1,file=target/AAVMF_VARS-aarch64.fd \
-    -drive format=raw,if=none,id=esp,file=fat:rw:target/esp-aarch64 \
+    -drive if=pflash,format=raw,unit=1,file=$WORK/AAVMF_VARS-aarch64.fd \
+    -drive format=raw,if=none,id=esp,file=fat:rw:$WORK/esp-aarch64 \
     -device virtio-blk-pci,drive=esp,bus=pcie.0 \
     "${SERIAL[@]}" "${QMP_ARGS[@]}" "${DISPLAY_ARGS[@]}" -no-reboot "$@"

@@ -1,9 +1,9 @@
 //! La copia que se queda atendiendo, en su nucleo.
 //!
-//! Da vueltas en vez de esperar una interrupcion porque esta placa no tiene MSI: un
-//! nucleo que gira es justamente para lo que sirve un nucleo propio.
+//! Da vueltas en vez de esperar una interrupcion: los drivers preguntan, y un nucleo que
+//! gira es justamente para lo que sirve un nucleo propio.
 
-use crate::e1000::{self, E1000};
+use crate::driver::Nic;
 use crate::status::{State, Status};
 use crate::mailbox::Mailbox;
 use crate::{entropy, heap, start, SETTINGS};
@@ -18,8 +18,6 @@ use verbs::gate;
 
 pub type Room = net::Room;
 
-/// Cuanto se le da a la placa para resetearse.
-const RESET_MS: u64 = 2000;
 /// Cada cuanto, por lo menos, se escribe como va.
 const REPORT_MS: u64 = 50;
 /// Despues de cuantos panicos se rinde, si no llego a estar en pie un rato.
@@ -75,11 +73,19 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
     tell!(status, seed, random.array());
     tell!(status, seeded, 1);
 
-    let shared = ask!(status, shared) as *mut e1000::Shared;
-    let card = E1000::start(ask!(status, window), shared, || ms() > RESET_MS);
-    let Ok(mut card) = card else {
-        tell!(status, state, State::CardBroken as u32);
-        return 0;
+    let card = Nic::start(
+        ask!(status, driver_at),
+        ask!(status, driver_bytes),
+        ask!(status, driver_live),
+        &raw mut (*status).card,
+    );
+    let mut card = match card {
+        Ok(card) => card,
+        Err(why) => {
+            tell!(status, card_error, why);
+            tell!(status, state, State::CardBroken as u32);
+            return 0;
+        }
     };
     tell!(status, mac, card.mac);
     tell!(status, port, wanted.port as u32);
@@ -130,7 +136,7 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
         tell!(status, local, got.local);
         tell!(status, received, card.received);
         tell!(status, sent, card.sent);
-        tell!(status, dropped, card.dropped);
+        tell!(status, dropped, card.dropped());
         tell!(status, heard, net.heard);
         tell!(status, trusted, net.trusted);
         tell!(status, connected, net.connected(now()) as u64);

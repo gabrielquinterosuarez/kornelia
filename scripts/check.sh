@@ -549,6 +549,35 @@ else
     NO_RNG=1 BLOB="$tmp/aarch64-auto.bin" run aarch64-sin-azar 240 --arch aarch64 \
         --what cores --resident
     closed "residente: no abre sin azar" || bad "aarch64 abre la red sin de donde sacar azar"
+    # Y con placas de otras marcas (D33): cada una es otro driver, y otro camino por la capa
+    # que los sostiene. Van de a tres a la vez, cada maquina con lo suyo: son muchas, y no
+    # comparten nada. Son todas las del paquete que QEMU emula y andan.
+    card() {
+        local arch=$1 nic=$2 log="$LOGS/$1-placa-$2.log"
+        WORK="$tmp/$arch-$nic" NIC=$nic BLOB="$tmp/$arch-auto.bin" timeout 200 \
+            python3 -u ./scripts/client.py --arch "$arch" --what cores --resident >"$log" 2>&1 \
+            && grep -qxFe "  residente: ok" "$log"
+    }
+    waiting=()
+    names=()
+    settle() {
+        local i
+        for i in "${!waiting[@]}"; do
+            wait "${waiting[$i]}" || bad "${names[$i]}: la placa no anda (queda en $LOGS)"
+        done
+        waiting=()
+        names=()
+    }
+    for it in x86_64:e1000e x86_64:rtl8139 x86_64:virtio-net-pci x86_64:vmxnet3 \
+              x86_64:i82559c aarch64:e1000e aarch64:rtl8139 aarch64:virtio-net-pci \
+              aarch64:vmxnet3; do
+        card "${it%:*}" "${it#*:}" &
+        waiting+=($!)
+        names+=("${it%:*}-placa-${it#*:}")
+        [ "${#waiting[@]}" -lt 3 ] || settle
+    done
+    settle
+
     # Y cuando **no** tiene que arrancar. Sin configurar, con algo que no se entiende, y
     # sin un nucleo libre: que lo diga, y que la maquina siga.
     refuses() {
@@ -563,6 +592,8 @@ else
     ./scripts/fill-settings.py target/payload-x86_64.bin "$tmp/unreadable.bin" --text prueba
     BLOB="$tmp/unreadable.bin" refuses ilegible 0xbad7
     BLOB="$tmp/x86_64-auto.bin" refuses sin-nucleo 0xbae4 --smp 1
+    # Una placa para la que no hay driver: que diga **cual es** (aca, 1022:2000).
+    NIC=pcnet BLOB="$tmp/x86_64-auto.bin" refuses placa-desconocida 0x20001022bae3
 
     step "el blob se carga, le habla al kernel y se puede cancelar"
     blob_dir=$tmp/blob

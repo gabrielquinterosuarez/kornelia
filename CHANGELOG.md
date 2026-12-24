@@ -61,6 +61,8 @@ No es el kernel (D4): usa sólo los once verbos.
   mitad de un pedido no le deja nada al que llega, y el que llega corta al que estaba.
 - El kernel le pide **azar al firmware** y lo entrega una sola vez (D32). Sin de dónde
   sacarlo, la red no se abre.
+- **Trae drivers para cientos de placas de red** (D33): los de iPXE, sin modificar. Carga
+  sólo el que corresponde, y si no hay ninguno dice qué placa es.
 - Un paquete que lo haga entrar en pánico no lo deja muerto: **se levanta solo**. Y los dos
   que se sabe que tiran a la biblioteca de red ni le llegan.
 

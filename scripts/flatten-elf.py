@@ -61,7 +61,7 @@ def check_relocations(path, data, machine, image_bytes):
     return total
 
 
-def flatten(path, program=False):
+def flatten(path, program=False, raw=False):
     with open(path, "rb") as f:
         data = f.read()
 
@@ -79,7 +79,7 @@ def flatten(path, program=False):
     # ser justo el principio. Si no lo es, el enlazador puso otra cosa adelante y
     # el blob saltaria al medio de una funcion — que no falla, hace cualquier
     # cosa.
-    if entry != 0:
+    if entry != 0 and not raw:
         raise SystemExit(
             f"{path}: la entrada esta en {entry:#x} y tiene que estar en 0.\n"
             f"  Lo pone `blob.ld`: la seccion .text.entry va primero.")

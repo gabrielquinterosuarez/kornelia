@@ -94,7 +94,7 @@ En `/sys/bus/pci/devices/*/` está todo lo que se lee del formato fijo, un archi
 |---|---|
 | **Decisiones** | D4 (el agente escribe sus drivers), D25 (al [[Firmware|firmware]] se le pide todo antes de `ExitBootServices`) |
 | **El verbo** | `describe {what:["pcie"]}` → `base`, `segment`, `bus_start`, `bus_end` |
-| **Dónde vive** | `kernel-core/src/protocol.rs:761#if q.pcie`, `kernel-core/src/acpi.rs:1095#unsafe fn read_mcfg`, `boot-uefi/src/lib.rs:551#unsafe fn add_pcie_window` |
+| **Dónde vive** | `kernel-core/src/protocol.rs:761#if q.pcie`, `kernel-core/src/acpi.rs:1095#unsafe fn read_mcfg`, `boot-uefi/src/lib.rs:552#unsafe fn add_pcie_window` |
 
 **El kernel publica dónde se pregunta, no la respuesta.** No enumera, no arma una lista de aparatos, no tiene tabla de drivers. Da la ventana ECAM y se corre: el recorrido lo hace el agente con `mem.claim` sobre la ventana y `mem.read` adentro (`scripts/client.py:2530#def pcie_scan`). Esa función es lo más parecido a `lspci` que hay acá, y está del lado del cliente, no del kernel (D4).
 

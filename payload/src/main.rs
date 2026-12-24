@@ -9,7 +9,7 @@
 #![no_std]
 #![no_main]
 
-mod e1000;
+mod driver;
 mod entropy;
 mod heap;
 mod launch;
@@ -61,7 +61,7 @@ unsafe extern "C" fn payload_main(base: u64) -> ! {
     match launch::launch(base, &door) {
         // Donde va contando como le va. Es lo unico que se puede dejar dicho.
         Ok(status) => gate::finish(status),
-        Err(why) => gate::finish(why as u64),
+        Err(why) => gate::finish(why.code()),
     }
 }
 

@@ -4860,7 +4860,8 @@ STATUS_FIELDS = [
     ("mac", "6s"), ("v4_prefix", "B"), ("v6_prefix", "B"), ("v4", "4s"), ("port", "I"),
     ("v6", "16s"), ("local", "16s"), ("received", "Q"), ("sent", "Q"),
     ("dropped", "Q"), ("heard", "Q"), ("trusted", "Q"), ("connected", "Q"),
-    ("conversations", "Q"), ("turns", "Q"),
+    ("conversations", "Q"), ("turns", "Q"), ("model", "I"), ("card_error", "i"),
+    ("driver", "16s"),
 ]
 STATUS_FORMAT = "<" + "".join(kind for _, kind in STATUS_FIELDS)
 RESIDENT_RUNNING, RESIDENT_STOPPED, RESIDENT_NO_RANDOMNESS = 2, 3, 6
@@ -5030,7 +5031,9 @@ def test_resident(proc, timeout, arch, port, cable):
     if not ok:
         print(f"  FALLA: no llego a estar andando: {s}")
         return 1
-    print(f"  atendiendo en su nucleo, placa {s['mac'].hex(':')}, puerto {s['port']}")
+    model = f"{s['model'] & 0xFFFF:04x}:{s['model'] >> 16:04x}"
+    print(f"  atendiendo en su nucleo con el driver {s['driver'].rstrip(bytes(1)).decode()},"
+          f" placa {model}, direccion {s['mac'].hex(':')}, puerto {s['port']}")
     show4 = lambda s: f"{ipaddress.ip_address(s['v4'])}/{s['v4_prefix']}"
     show6 = lambda s: f"{ipaddress.ip_address(s['v6'])}/{s['v6_prefix']}"
 

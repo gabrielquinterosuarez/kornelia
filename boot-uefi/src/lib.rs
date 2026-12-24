@@ -379,10 +379,11 @@ const BLOB_NAME: [u16; 9] = [
 /// el mapa informa como memoria del kernel — asi que `mem.claim` no se lo puede
 /// entregar al agente por accidente.
 ///
-/// 256 KiB alcanzan de sobra para lo que D19 pide: un cargador de unos KB que
-/// sabe leer el resto desde el disco. Si el archivo no entra, se dice y no se
-/// ejecuta nada: medio cargador es peor que ninguno.
-const MAX_BLOB: usize = 256 * 1024;
+/// Un cargador (D19) son unos KB, pero el blob tambien puede ser el programa que
+/// atiende por red, con los drivers de todas las placas adentro (D31, D33): eso
+/// ronda el MiB. Si el archivo no entra, se dice y no se ejecuta nada: medio
+/// cargador es peor que ninguno.
+const MAX_BLOB: usize = 4 * 1024 * 1024;
 static mut BLOB: [u8; MAX_BLOB] = [0; MAX_BLOB];
 
 // ---------------------------------------------------------------------------

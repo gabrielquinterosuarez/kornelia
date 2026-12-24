@@ -23,6 +23,10 @@ pub struct Found {
     pub bdf: u64,
     /// Donde estan sus registros.
     pub window: u64,
+    /// Que modelo es: dispositivo arriba y fabricante abajo.
+    pub model: u32,
+    /// Su pagina de configuracion.
+    pub config: u64,
 }
 
 /// Recorre PCIe y devuelve el primero que sea lo que se busca, ya prendido.
@@ -97,7 +101,8 @@ pub fn find<const R: usize>(
                 k.write_u16(cfg.handle, at + 4, 0x0006);
                 let window = bar0(k, cfg.handle, at);
                 k.release(cfg.handle);
-                return Some(Found { bdf: bus << 8 | slot, window: window? });
+                let config = pcie.base + (bus - pcie.first) * BUS_WINDOW + at;
+                return Some(Found { bdf: bus << 8 | slot, window: window?, model: who, config });
             }
             if header & 0x7F == 1 {
                 // Un puente: del otro lado hay un bus, y su numero lo dice el.
@@ -114,6 +119,51 @@ pub fn find<const R: usize>(
         k.release(cfg.handle);
         bus += 1;
     }
+}
+
+/// Una ventana de un aparato: donde esta y cuanto mide. Cero es que no hay.
+#[derive(Clone, Copy, Default)]
+pub struct Window {
+    pub start: u64,
+    pub bytes: u64,
+    /// Si es de puertos de entrada y salida, y no de memoria.
+    pub ports: bool,
+}
+
+/// Todas las ventanas de un aparato, por la pagina de configuracion que se reclamo.
+///
+/// Cuanto mide cada una no esta escrito en ningun lado: se le escribe todo unos y se mira
+/// que bits se quedaron. Mientras tanto la direccion es cualquiera, asi que se lo apaga.
+pub fn windows<const R: usize>(k: &mut Session<R>, config: u64) -> Option<[Window; 6]> {
+    let mut out = [Window::default(); 6];
+    let command = k.read_reg(config, 4, 2)?;
+    k.write_reg(config, 4, command & !3, 2)?;
+    let mut i = 0;
+    while i < 6 {
+        let at = 0x10 + 4 * i as u64;
+        let low = k.read_u32(config, at)? as u64;
+        let ports = low & 1 != 0;
+        let wide = !ports && low & 6 == 4 && i < 5;
+        let high = if wide { k.read_u32(config, at + 4)? as u64 } else { 0 };
+        k.write_reg(config, at, 0xFFFF_FFFF, 4)?;
+        let mut kept = k.read_u32(config, at)? as u64;
+        if wide {
+            k.write_reg(config, at + 4, 0xFFFF_FFFF, 4)?;
+            kept |= (k.read_u32(config, at + 4)? as u64) << 32;
+            k.write_reg(config, at + 4, high, 4)?;
+        }
+        k.write_reg(config, at, low, 4)?;
+        let kept = kept & if ports { !3 } else { !0xF };
+        out[i] = Window {
+            start: (high << 32 | low) & if ports { !3 } else { !0xF },
+            // El bit mas bajo que se quedo es el tamano.
+            bytes: kept & kept.wrapping_neg(),
+            ports,
+        };
+        i += if wide { 2 } else { 1 };
+    }
+    k.write_reg(config, 4, command, 2)?;
+    Some(out)
 }
 
 /// Donde tiene sus registros el aparato: su primer BAR.

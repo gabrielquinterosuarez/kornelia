@@ -327,6 +327,24 @@ impl<const R: usize> Session<R> {
         self.claim_reply(w.done()?)
     }
 
+    /// Lo mismo, debajo de una direccion. Hay aparatos que solo saben escribir 32 bits de
+    /// direccion, y lo que quede mas arriba no lo alcanzan.
+    pub fn claim_private_below(&mut self, bytes: u64, align: u64, below: u64) -> Option<Claim> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("mem.claim");
+        w.map(3);
+        w.text("bytes");
+        w.uint(bytes);
+        w.text("align");
+        w.uint(align);
+        w.text("below");
+        w.uint(below);
+        self.claim_reply(w.done()?)
+    }
+
     /// Escribe en un reclamo. En uno privado es el unico camino: el que corre sin
     /// privilegio no lo alcanza, y el kernel si.
     ///
