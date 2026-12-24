@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- Nada puede salir de esta pagina: el navegador no la deja conectarse a ningun lado. Las
+     claves se inventan aca, y que se queden aca no es una promesa, es esta linea. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Instalador de Kornelia</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23ffcf1b'/%3E%3Cpath d='M4 3h2v4h1l3-4h2L9 8l3 5h-2L7 9H6v4H4z' fill='%23111'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#161616);--ink:light-dark(#111,#f2f2f0);--soft:light-dark(#5b5b57,#a9a9a4);--line:light-dark(#d9d9d4,#3a3a38);--field:light-dark(#fff,#202020);--sun:#ffcf1b;--pale:light-dark(#fff6d1,#2b2713);--go:light-dark(#111,#ffcf1b);--on:light-dark(#fff,#111);--bad:light-dark(#b3261e,#ff9a8f);--good:light-dark(#17663a,#7fd6a0)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 "Avenir Next","Segoe UI Variable Text","Segoe UI",Cantarell,"Noto Sans",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4.5vw,64px) max(5vw,16px)}
+.in{max-width:1120px;margin:auto}
+h1{font-size:clamp(34px,5vw,54px);line-height:1.04;letter-spacing:-.02em;margin:0 0 18px;font-weight:700;text-wrap:balance}
+h2{font-size:clamp(25px,3vw,33px);line-height:1.15;letter-spacing:-.012em;margin:0 0 8px;font-weight:700;text-wrap:balance}
+h3{font-size:18px;margin:0 0 6px}
+p{margin:0 0 14px;max-width:62ch}
+a{color:inherit}
+.hero{background:var(--sun);color:#111;color-scheme:light}
+.hero .in{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(24px,4vw,56px);align-items:center}
+.hero p{font-size:19px;line-height:1.5}
+.mark{display:block;height:32px;width:auto;margin:0 0 clamp(18px,3vw,36px)}
+.monitor{margin:0}
+.screen div{background:#111;border-radius:14px;padding:12px 12px 26px}
+.monitor canvas{display:block;width:100%;height:auto;background:#000;border-radius:3px}
+.screen::after{content:"";display:block;width:28%;height:26px;margin:auto;background:#111;clip-path:polygon(18% 0,82% 0,100% 100%,0 100%)}
+.monitor figcaption{font-size:15px;margin-top:14px;text-align:center}
+.step{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:20px clamp(24px,5vw,72px);padding-block:clamp(32px,4vw,56px);border-top:1px solid var(--line)}
+.step:first-child{border:0;padding-top:0}.step:last-child{padding-bottom:0}
+.why{color:var(--soft)}
+label,legend{display:block;font-weight:600;margin:0 0 6px;padding:0}
+fieldset{border:0;margin:0 0 20px;padding:0}
+input[type=text],textarea{width:100%;font:inherit;font-size:16px;line-height:1.4;color:inherit;background:var(--field);border:1.5px solid var(--line);border-radius:8px;padding:11px 12px;min-height:46px}
+textarea{resize:vertical;min-height:92px}
+.key{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-size:15px}
+input[aria-invalid=true]{border-color:var(--bad)}
+:focus-visible{outline:3px solid light-dark(#2563c9,#8ab4ff);outline-offset:2px}
+.pick{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:10px}
+.pick label{display:grid;align-content:start;grid-template-columns:22px 1fr;gap:2px 10px;border:1.5px solid var(--line);border-radius:10px;padding:13px 14px;margin:0;cursor:pointer;font-weight:600}
+.pick input{width:20px;height:20px;margin:2px 0 0;accent-color:var(--go)}
+.pick small{grid-column:2;font-weight:400;font-size:15px;color:var(--soft)}
+.pick label:has(:checked){border-color:var(--ink);background:var(--pale)}
+button,.file{font:inherit;font-weight:600;line-height:1.2;min-height:48px;padding:12px 20px;border-radius:8px;border:1.5px solid var(--ink);background:none;color:inherit;cursor:pointer;display:inline-flex;align-items:center}
+button.go{background:var(--go);color:var(--on);border-color:var(--go)}
+button:hover,.file:hover{text-decoration:underline;text-underline-offset:3px}
+button:disabled{opacity:.45;cursor:default;text-decoration:none}
+button.link{border:0;padding:4px 0;min-height:44px;font-weight:500;text-decoration:underline;text-underline-offset:3px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.person{border:1.5px solid var(--line);border-radius:10px;padding:14px;margin-bottom:10px}
+.person .row{justify-content:space-between}
+.person .link{min-height:0;padding:0;font-size:15px}
+.err{color:var(--bad);font-size:15px;margin:6px 0 0}.err:empty{display:none}
+.say{border-radius:10px;background:var(--pale);padding:14px 16px;margin:14px 0;max-width:none}
+.say:empty{display:none}
+.say b.ok{color:var(--good)}.say b.no{color:var(--bad)}
+.say p:last-child,.say ul:last-child{margin:0}
+ul,ol{padding-left:1.25em;margin:0 0 14px}li{margin-bottom:6px}
+.stick{display:block;width:100%;max-width:430px;height:auto;margin:4px 0 20px}
+.stick .fill{transition:width .35s}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:14px}
+.then{background:light-dark(#f1f1ee,#1f1f1e)}
+.then .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:clamp(28px,4vw,56px)}
+kbd{font:inherit;font-weight:600;font-size:15px;line-height:1.3;border:1.5px solid var(--ink);border-radius:5px;padding:2px 7px;white-space:nowrap}
+code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-size:15px;overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;font-size:16px;margin-bottom:14px}td{padding:7px 0;border-top:1px solid var(--line);vertical-align:top}td:last-child{text-align:right}
+pre{background:var(--field);border:1.5px solid var(--line);border-radius:8px;padding:12px;margin:0 0 10px;white-space:pre-wrap;overflow-wrap:anywhere;font:14.5px/1.5 ui-monospace,Consolas,monospace}
+details{margin-top:14px}summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:center;gap:8px}summary::before{content:"+";font-size:22px;width:16px}details[open] summary::before{content:"–"}
+footer{font-size:15px;color:var(--soft)}footer p{max-width:none}
+[hidden]{display:none!important}
+@media(max-width:820px){.hero .in,.step{grid-template-columns:minmax(0,1fr)}.step{gap:14px}}
+@media(prefers-reduced-motion:reduce){.stick .fill{transition:none}}
+</style>
+</head>
+<body>
+
+<header class="band hero"><div class="in">
+  <div>
+    <canvas class="mark" id="mark" role="img" aria-label="Kornelia"></canvas>
+    <h1>Convertí un pendrive en Kornelia</h1>
+    <p>Lo enchufás, prendés la PC, y tu agente la maneja por la red. Al sacarlo, la PC vuelve a ser la de siempre.</p>
+    <p>Necesitás un pendrive, una PC con cable de red, y unos cinco minutos.</p>
+  </div>
+  <figure class="monitor">
+    <div class="screen"><div><canvas id="screen" width="960" height="600" role="img" aria-label="Así se ve la pantalla de la PC cuando Kornelia arrancó: a la derecha, un cartel blanco con la dirección a la que hay que conectarse."></canvas></div></div>
+    <figcaption>Así vas a ver la pantalla. La dirección del cartel es la que después le das a WireGuard.</figcaption>
+  </figure>
+</div></header>
+
+<main class="band"><div class="in">
+
+  <section class="step">
+    <div><h2>¿Va a andar en tu PC?</h2>
+      <p class="why">Kornelia se maneja por la red, así que lo que decide es la placa. Podés saltear esto y probar: si no la conoce, te lo dice en la pantalla.</p></div>
+    <div>
+      <fieldset><legend>¿Qué procesador tiene?</legend>
+        <div class="pick">
+          <label><input type="radio" name="arch" value="x86_64" checked>Intel o AMD<small>Casi cualquier PC o notebook</small></label>
+          <label><input type="radio" name="arch" value="aarch64">ARM con UEFI<small>Placas y servidores ARM</small></label>
+        </div></fieldset>
+      <label for="cards">Tu placa de red</label>
+      <textarea id="cards" class="key" spellcheck="false" autocomplete="off" placeholder="I219-V, o 8086:15bc"></textarea>
+      <div class="say" id="cards-say" aria-live="polite"></div>
+      <details><summary>Cómo saber cuál es</summary>
+        <p>En la PC donde lo vas a usar, abrí una terminal, copiá esto y pegá arriba todo lo que salga.</p>
+        <h3>Windows (PowerShell)</h3><pre>Get-PnpDevice -Class Net -PresentOnly | Select -Expand InstanceId</pre>
+        <h3>Linux</h3><pre>lspci -nn | grep -i ethernet</pre>
+        <p class="why">El Wi-Fi no sirve todavía: tiene que ser por cable.</p></details>
+    </div>
+  </section>
+
+  <section class="step">
+    <div><h2>¿Quién puede entrar?</h2>
+      <p class="why">Cada uno entra con su propia llave. Quien tenga una <strong>maneja la PC entera</strong>, así que dásela sólo a quien le darías la PC.</p></div>
+    <div><div id="people"></div>
+      <button type="button" class="link" id="add">Agregar a alguien más</button></div>
+  </section>
+
+  <section class="step">
+    <div><h2>¿Cómo se conecta a la red?</h2>
+      <p class="why">Si en tu casa u oficina enchufás una PC y anda, es automática.</p></div>
+    <div>
+      <fieldset><legend>Dirección</legend><div class="pick">
+        <label><input type="radio" name="net" value="auto" checked>Automática<small>Se la da la red. La vas a ver en la pantalla.</small></label>
+        <label><input type="radio" name="net" value="fixed">Fija<small>La elegís vos, y no cambia.</small></label>
+      </div></fieldset>
+      <div id="fixed" class="two" hidden>
+        <div><label for="v4">Dirección IPv4</label><input type="text" id="v4" inputmode="decimal" autocomplete="off" placeholder="192.168.1.50/24"><p class="err" id="v4-err"></p></div>
+        <div><label for="gw4">Router</label><input type="text" id="gw4" inputmode="decimal" autocomplete="off" placeholder="192.168.1.1"><p class="err" id="gw4-err"></p></div>
+      </div>
+      <details><summary>Más opciones de red</summary>
+        <div class="two">
+          <div><label for="v6">IPv6</label><input type="text" id="v6" autocomplete="off" value="auto"><p class="err" id="v6-err"></p><p class="why">Escribí <code>auto</code>, <code>no</code>, o una dirección con su prefijo.</p></div>
+          <div><label for="port">Puerto</label><input type="text" id="port" inputmode="numeric" autocomplete="off" value="51820"><p class="err" id="port-err"></p><p class="why">Es UDP. Para entrar desde afuera de tu red, abrilo en el router.</p></div>
+        </div></details>
+    </div>
+  </section>
+
+  <section class="step">
+    <div><h2>Prepará el pendrive</h2>
+      <p class="why">Tiene que estar en formato <strong>FAT32</strong>. Los de más de 32 GB suelen venir en otro: Windows no los pasa a FAT32 con el clic derecho, así que es más fácil usar uno chico.</p>
+      <p class="why">No se borra nada: se agregan dos archivos.</p></div>
+    <div>
+      <svg class="stick" viewBox="0 0 430 112" aria-hidden="true">
+        <rect x="8" y="98" width="330" height="8" rx="4" fill="currentColor" opacity=".12"/>
+        <path d="M312 26h96a8 8 0 0 1 8 8v44a8 8 0 0 1-8 8h-96z" fill="#c9ccd0"/><path d="M312 70h104v8a8 8 0 0 1-8 8h-96z" fill="#a3a7ad"/>
+        <rect x="346" y="38" width="16" height="12" fill="#6c7076"/><rect x="380" y="38" width="16" height="12" fill="#6c7076"/>
+        <rect x="10" y="10" width="308" height="92" rx="16" fill="#1b1b1b"/><path d="M10 78h308v8a16 16 0 0 1-16 16H26a16 16 0 0 1-16-16z" fill="#000"/>
+        <rect x="28" y="26" width="236" height="44" rx="6" fill="#3a3a38"/><rect class="fill" id="bar" x="28" y="26" width="0" height="44" rx="6" fill="#ffcf1b"/>
+        <circle cx="291" cy="48" r="9" fill="#3a3a38"/><circle id="led" cx="291" cy="48" r="6" fill="#111"/>
+      </svg>
+      <div class="row">
+        <button type="button" class="go" id="usb" hidden>Elegir el pendrive y copiar</button>
+        <button type="button" id="zip">Bajar los archivos en un ZIP</button>
+      </div>
+      <div class="say" id="done" aria-live="polite"></div>
+      <div id="keys" hidden>
+        <h3 style="margin-top:24px">Guardá las llaves</h3>
+        <p>Están sólo en esta página. Si la cerrás sin guardarlas, hay que armar el pendrive de nuevo.</p>
+        <div class="row" id="files"></div>
+      </div>
+    </div>
+  </section>
+</div></main>
+
+<section class="band then"><div class="in">
+  <div><h2>Arrancá la PC</h2>
+    <ol>
+      <li>Conectá el cable de red y el pendrive.</li>
+      <li>Prendela y apretá varias veces la tecla del menú de arranque:</li>
+    </ol>
+    <table><tbody id="brands"></tbody></table>
+    <ol start="3">
+      <li>Elegí el pendrive. En unos segundos aparece el cartel blanco.</li>
+    </ol>
+    <details><summary>El pendrive no aparece, o dice que no está permitido</summary>
+      <p>Falta apagar <strong>Secure Boot</strong> en la configuración de la PC: Kornelia no está firmada por Microsoft.</p>
+      <p><strong>Si tenés Windows, antes buscá tu clave de BitLocker</strong> en <code>aka.ms/myrecoverykey</code>. Al apagar Secure Boot, Windows puede pedírtela la próxima vez que arranque. No se pierde nada, pero sin la clave no te deja entrar.</p></details>
+    <details><summary>¿Le puede pasar algo a mi disco?</summary>
+      <p>Kornelia arranca del pendrive y, por su cuenta, no lee ni escribe el disco de la PC. Tampoco cambia cómo arranca: sacás el pendrive y vuelve Windows o Linux.</p>
+      <p>Pero quien entre con una llave puede hacer <strong>cualquier cosa</strong> con la PC, también con el disco. Si tiene algo que no podés perder, desconectalo o apagalo en la configuración de la PC.</p></details>
+    <h2 style="margin-top:36px">¿Dejó un número?</h2>
+    <p>Si en vez del cartel la pantalla termina con <code>the blob returned, leaving 0x…</code>, algo faltó. Escribí el número:</p>
+    <label for="code">Número</label><input type="text" id="code" class="key" autocomplete="off" spellcheck="false" placeholder="0x816810ecbae3">
+    <div class="say" id="code-say" aria-live="polite"></div>
+  </div>
+  <div><h2>Conectate</h2>
+    <ol>
+      <li>Instalá <strong>WireGuard</strong> en la computadora desde la que vas a entrar. Es gratis y está en <code>wireguard.com/install</code>.</li>
+      <li>Escribí la dirección que muestra el cartel y bajá la llave completa:</li>
+    </ol>
+    <label for="where">Dirección del cartel</label>
+    <input type="text" id="where" autocomplete="off" placeholder="192.168.1.37:51820"><p class="err" id="where-err"></p>
+    <div class="row" style="margin:12px 0 18px"><button type="button" class="go" id="complete" disabled>Bajar la llave completa</button>
+      <label class="file" for="old" id="old-label" style="margin:0">Ya la había guardado<input type="file" id="old" accept=".conf" hidden></label></div>
+    <div class="say" id="complete-say" aria-live="polite"></div>
+    <ol start="3"><li>Importá el archivo en WireGuard y activalo. La PC queda en <code>10.77.0.1</code>.</li><li>Pasale esto a tu agente:</li></ol>
+    <pre id="prompt"></pre><button type="button" id="copy">Copiar</button>
+  </div>
+</div></section>
+
+<footer class="band"><div class="in">
+  <p>Esta página anda sin internet y no manda nada a ningún lado: el navegador tiene prohibido conectarla. Las llaves se inventan acá.</p>
+  <p>Kornelia es experimental. <span id="version"></span> El kernel es MIT o Apache-2.0; el programa de red lleva drivers de iPXE y se distribuye bajo la GPL versión 2.</p>
+</div></footer>
+
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+/*CORE*/
+{
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const arch = () => document.querySelector("[name=arch]:checked").value;
+const isFixed = () => document.querySelector("[name=net]:checked").value === "fixed";
+let made = null, saved = true;
+
+/* ---- La pantalla: las mismas letras y el mismo cartel que `payload/src/panel.rs` ---- */
+const glyphs = fromB64(data.glyphs);
+function letter(g, x, y, scale, char, ink) {
+  const n = (char.charCodeAt(0) >= 32 && char.charCodeAt(0) <= 126 ? char.charCodeAt(0) : 63) - 32;
+  g.fillStyle = ink;
+  for (let row = 0; row < 16; row++) for (let col = 0; col < 8; col++)
+    if (glyphs[n * 16 + row] & 128 >> col) g.fillRect(x + col * scale, y + row * scale, scale, scale);
+}
+const write = (g, x, y, scale, text, ink) => [...text].forEach((c, i) => letter(g, x + i * 8 * scale, y, scale, c, ink));
+function drawMark() {
+  const c = $("mark"); c.width = 8 * 8 * 4; c.height = 16 * 4;
+  write(c.getContext("2d"), 0, 0, 4, "KORNELIA", "#111");
+}
+function drawScreen(address) {
+  const g = $("screen").getContext("2d");
+  g.fillStyle = "#000"; g.fillRect(0, 0, 960, 600);
+  ["== agent-centric kernel ==", `architecture: ${arch()}`, "memory: 7.8 GiB free", "",
+   "No processes. No files.", "No shell. No users.", "faults: captured", "machine: 8 cores (8 usable)", "iommu: on. with nothing",
+   "  declared, no device", "  reaches memory", "blob: loaded from blob.bin", "  running, supervised", "-- CBOR --"]
+    .forEach((line, i) => write(g, 14, 14 + i * 26, 1.5, line, "#fff"));
+  const S = 2.25, W = 32 * 8 * S, x = 960 - W - 20;
+  g.fillStyle = "#fff"; g.fillRect(x, 20, W, 13 * 16 * S);
+  ["KORNELIA", "", "Lista. Conectate a:", "", address, "", "Nadie conectado todavia."]
+    .forEach((line, i) => write(g, x + 16 * S, 20 + (i + 1) * 16 * S, S, line, "#000"));
+}
+
+/* ---- Placas ---- */
+function checkCards() {
+  const say = $("cards-say"), text = $("cards").value.trim(), known = data.arches[arch()].cards;
+  say.replaceChildren();
+  if (!text) return;
+  let ids = readCards(text);
+  if (!ids.length) {
+    const words = text.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (words.length < 3) return;
+    const hits = Object.keys(known).filter(k => known[k].toLowerCase().replace(/[^a-z0-9]/g, "").includes(words));
+    if (!hits.length) return say.append(el("p", {}, "No encontré ninguna que se llame así. Probá con el número, que es más seguro."));
+    say.append(el("p", {}, el("b", { className: "ok" }, hits.length > 1 ? `Hay ${hits.length} con ese nombre, y las maneja: ` : "Esa la maneja: "),
+      hits.slice(0, 8).map(k => `${known[k]} (${k})`).join(", ") + (hits.length > 8 ? "…" : "")));
+    ids = hits;
+  } else {
+    const list = el("ul");
+    for (const id of ids) list.append(id in known
+      ? el("li", {}, el("b", { className: "ok" }, "Tiene driver: "), `${known[id] || "placa"} (${id})`)
+      : el("li", {}, el("b", { className: "no" }, "No tiene driver: "), `${id}. Puede ser el Wi-Fi, o una placa que falta.`));
+    say.append(list);
+  }
+  const good = ids.filter(id => id in known);
+  if (good.length && !good.some(id => data.tested.includes(id)))
+    say.append(el("p", { className: "why" }, "El driver es de iPXE y ahí anda, pero nadie probó todavía esta placa con Kornelia. Probala antes de contar con ella."));
+}
+
+/* ---- Gente ---- */
+const people = [{ name: "yo", mine: false, text: "" }];
+function drawPeople() {
+  $("people").replaceChildren(...people.map((p, i) => {
+    const name = el("input", { type: "text", id: `name${i}`, value: p.name, maxLength: 24, autocomplete: "off", oninput: e => { p.name = e.target.value; touched(); } });
+    const own = (value, title, note) => {
+      const r = el("input", { type: "radio", name: `how${i}`, checked: p.mine === value, onchange: () => { p.mine = value; touched(); drawPeople(); } });
+      return el("label", {}, r, title, el("small", {}, note));
+    };
+    const box = el("div", { className: "person" },
+      el("div", { className: "row" }, el("label", { htmlFor: name.id }, "Nombre"),
+        ...(people.length > 1 ? [el("button", { type: "button", className: "link", onclick: () => { people.splice(i, 1); touched(); drawPeople(); } }, "Quitar")] : [])),
+      name,
+      el("div", { className: "pick", style: "margin-top:12px" },
+        own(false, "Llave nueva", "La inventa esta página."), own(true, "Ya tiene una", "Pegás su clave pública.")));
+    if (p.mine) {
+      const err = el("p", { className: "err", id: `key${i}-err` });
+      const field = el("input", { type: "text", id: `key${i}`, className: "key", value: p.text, spellcheck: false, autocomplete: "off", placeholder: "La que WireGuard llama PublicKey",
+        oninput: e => { p.text = e.target.value; touched(); show(field, err, !p.text || readKey(p.text) ? "" : "No es una clave de WireGuard: son 44 letras y termina en =."); } });
+      field.setAttribute("aria-label", "Clave pública");
+      box.append(el("div", { style: "margin-top:12px" }, field, err));
+    }
+    return box;
+  }));
+  $("add").hidden = people.length >= 8;
+}
+$("add").onclick = () => { people.push({ name: `persona ${people.length + 1}`, mine: false, text: "" }); touched(); drawPeople(); $(`name${people.length - 1}`).select(); };
+
+/* ---- Leer lo elegido ---- */
+function show(field, err, text) { err.textContent = text; field.setAttribute("aria-invalid", !!text); }
+function read() {
+  let first = null;
+  const check = (id, value, text) => { show($(id), $(`${id}-err`), value ? "" : text); if (!value) first ??= $(id); return value; };
+  const everyone = people.map((p, i) => {
+    if (!p.mine) return { name: p.name };
+    const key = readKey(p.text);
+    show($(`key${i}`), $(`key${i}-err`), key ? "" : "Falta su clave pública, o no es una clave de WireGuard.");
+    if (!key) first ??= $(`key${i}`);
+    return { name: p.name, key };
+  });
+  const keys = everyone.filter(p => p.key).map(p => b64(p.key));
+  keys.forEach((k, n) => { if (keys.indexOf(k) !== n) { const i = everyone.findLastIndex(p => p.key && b64(p.key) === k); show($(`key${i}`), $(`key${i}-err`), "Esta clave ya la tiene otra persona de la lista."); first ??= $(`key${i}`); } });
+  let v4 = "auto", v6 = "auto";
+  if (isFixed()) {
+    v4 = check("v4", readFixed($("v4").value, readV4, 32, 24), "Escribila como 192.168.1.50/24.");
+    const gw = $("gw4").value.trim();
+    const router = gw ? readV4(gw) : null;
+    check("gw4", !gw || router, "Escribilo como 192.168.1.1, o dejalo vacío.");
+    if (v4 && router) v4.router = router;
+  }
+  const six = $("v6").value.trim().toLowerCase();
+  if (six === "no" || six === "off") v6 = "off";
+  else if (six !== "auto" && six !== "") v6 = check("v6", readFixed(six, readV6, 128, 64), "Escribí auto, no, o una dirección como fd00::7/64.");
+  else check("v6", true);
+  const port = Number($("port").value);
+  check("port", Number.isInteger(port) && port >= 1 && port <= 65535, "Un número de 1 a 65535.");
+  if (first) { const d = first.closest("details"); if (d) d.open = true; first.focus(); return null; }
+  return { people: everyone, v4, v6, port };
+}
+/** Cambio algo: el pendrive que se haya armado ya no es el de esta configuracion. */
+function touched() {
+  if (!made) return;
+  made = null;
+  $("keys").hidden = true;
+  $("complete-say").replaceChildren();
+  $("done").replaceChildren(el("p", {}, "Cambiaste algo. Volvé a armar el pendrive para que valga."));
+  progress(0); refreshWhere();
+}
+
+/* ---- Archivos ---- */
+async function unpack(text) {
+  const stream = new Blob([fromB64(text)]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+function save(name, content, type = "application/octet-stream") {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  el("a", { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+function progress(part) {
+  $("bar").setAttribute("width", 236 * part);
+  $("led").setAttribute("fill", part === 1 ? "#5fe08d" : part ? "#ffcf1b" : "#111");
+}
+async function prepare() {
+  const chosen = read();
+  if (!chosen) return null;
+  const parts = data.arches[arch()], result = plan(chosen);
+  const [kernel, program] = await Promise.all([unpack(parts.kernel), unpack(parts.program)]);
+  return { result, files: usbFiles(arch(), kernel, fill(program, result.settings)) };
+}
+const slug = text => text.normalize("NFD").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase().slice(0, 15) || "llave";
+/* Si no la eligio nadie, la unica que se sabe de antemano es la fija. */
+const known = () => isFixed() && readFixed($("v4").value, readV4, 32, 24) ? `${dotted(readFixed($("v4").value, readV4, 32, 24).address)}:${made.port}` : null;
+
+function finish(ready, message) {
+  made = ready.result; saved = false;
+  $("done").replaceChildren(...message);
+  $("keys").hidden = false;
+  $("files").replaceChildren(...made.everyone.map(p => el("button", { type: "button", className: "go", onclick: () => { save(`kornelia-${slug(p.name)}.conf`, clientFile(made, p, known())); p.saved = true; saved = made.everyone.every(x => x.saved); } }, `Guardar la de ${p.name || "alguien"}`)));
+  refreshWhere();
+}
+const failed = e => { progress(0); $("done").replaceChildren(el("p", {}, el("b", { className: "no" }, "No se pudo. "), e.message)); };
+
+$("zip").onclick = async () => {
+  try {
+    const ready = await prepare();
+    if (!ready) return;
+    save("kornelia-pendrive.zip", zip(ready.files), "application/zip");
+    progress(1);
+    finish(ready, [el("p", {}, el("b", { className: "ok" }, "Bajó el ZIP. "), "Descomprimilo en la raíz del pendrive. Tiene que quedar la carpeta ", el("code", {}, "EFI"), " y al lado el archivo ", el("code", {}, "blob.bin"), "."),
+      el("p", {}, "Ese ZIP lleva la clave de la máquina. Cuando termines, borralo.")]);
+  } catch (e) { failed(e); }
+};
+
+/* Escribir directo en el pendrive. Lo dejan hacer Chrome y Edge; en los demas queda el ZIP. */
+if (window.showDirectoryPicker) { $("usb").hidden = false; } else { $("zip").classList.add("go"); }
+$("usb").onclick = async () => {
+  if (!read()) return;
+  let dir;
+  try { dir = await showDirectoryPicker({ mode: "readwrite", id: "kornelia" }); } catch { return; }
+  try {
+    const there = new Set();
+    for await (const name of dir.keys()) there.add(name.toLowerCase());
+    // El disco del sistema no se toca ni por error.
+    if (["windows", "program files", "users", "usr", "etc", "system"].filter(x => there.has(x)).length > 1)
+      throw new Error("Eso parece el disco de una computadora, no un pendrive. No escribí nada.");
+    if (there.has("efi") && !there.has("blob.bin")) {
+      const yes = el("button", { type: "button", className: "go", onclick: () => copy(dir) }, "Reemplazar el arranque");
+      return $("done").replaceChildren(el("p", {}, el("b", { className: "no" }, "Ese pendrive ya arranca otra cosa. "), "Si seguís, deja de arrancarla. Los demás archivos quedan."), yes);
+    }
+    await copy(dir);
+  } catch (e) { failed(e); }
+};
+async function copy(dir) {
+  try {
+    const ready = await prepare();
+    if (!ready) return;
+    $("done").replaceChildren(el("p", {}, "Copiando…"));
+    let n = 0;
+    for (const [path, bytes] of ready.files) {
+      const parts = path.split("/"), name = parts.pop();
+      let at = dir;
+      for (const p of parts) at = await at.getDirectoryHandle(p, { create: true });
+      const file = await at.getFileHandle(name, { create: true });
+      const out = await file.createWritable();
+      await out.write(bytes);
+      await out.close();
+      progress((++n - .5) / ready.files.length);
+      // Se lee de vuelta: un pendrive gastado dice que si y guarda otra cosa.
+      const back = new Uint8Array(await (await file.getFile()).arrayBuffer());
+      if (back.length !== bytes.length || crc32(back) !== crc32(bytes)) throw new Error("Lo que quedó en el pendrive no es lo que se escribió. Probá con otro.");
+      progress(n / ready.files.length);
+    }
+    finish(ready, [el("p", {}, el("b", { className: "ok" }, "El pendrive está listo. "), "Expulsalo antes de sacarlo.")]);
+  } catch (e) { failed(e); }
+}
+
+/* ---- Despues de arrancar ---- */
+let old = null;
+function refreshWhere() {
+  const text = $("where").value.trim(), good = readEndpoint(text, made ? made.port : 51820);
+  show($("where"), $("where-err"), !text || good ? "" : "Copiala como está en el cartel, por ejemplo 192.168.1.37:51820.");
+  $("complete").disabled = !good || !(made || old);
+  if (text && good && !made && !old) $("where-err").textContent = "Falta la llave: elegí el archivo que habías guardado.";
+  drawScreen(good && good.length <= 28 ? good : isFixed() && readFixed($("v4").value, readV4, 32, 24) ? `${$("v4").value.trim().split("/")[0]}:${$("port").value}` : `192.168.1.37:${$("port").value || 51820}`);
+}
+$("where").oninput = refreshWhere;
+$("old").onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text(), ok = withEndpoint(text, "1.2.3.4:5");
+  old = ok ? { name: file.name, text } : null;
+  $("complete-say").replaceChildren(el("p", {}, ok ? `Usando ${file.name}.` : "Ese archivo no es una llave de WireGuard."));
+  refreshWhere();
+};
+$("complete").onclick = () => {
+  const at = readEndpoint($("where").value, made ? made.port : 51820);
+  if (old) save(old.name, withEndpoint(old.text, at));
+  else { made.everyone.forEach(p => { save(`kornelia-${slug(p.name)}.conf`, clientFile(made, p, at)); p.saved = true; }); saved = true; }
+  $("complete-say").replaceChildren(el("p", {}, el("b", { className: "ok" }, "Lista. "), "Es la que tenés que importar en WireGuard."));
+};
+$("code").oninput = e => {
+  const say = $("code-say"), text = e.target.value.trim(), got = readCode(text);
+  say.replaceChildren();
+  if (!text) return;
+  if (!got) return say.append(el("p", {}, "Son números y letras de la a a la f, como 0x816810ecbae3."));
+  if (got.card) return say.append(el("p", {}, el("b", { className: "no" }, "No hay driver para tu placa de red. "), "Es la ", el("code", {}, got.card), ". Con ese número se sabe cuál falta. Mientras tanto podés probar con otra placa por cable."));
+  say.append(el("p", {}, got.reason || "Ese número no es un error: el programa arrancó. Esperá el cartel, y revisá que el cable de red esté conectado."));
+};
+
+const prompt = () => `Tenés una máquina entera para vos, corriendo Kornelia: un kernel sin procesos, sin archivos y sin shell, pensado para que lo opere un agente.
+
+Está en 10.77.0.1, puerto TCP ${$("port").value || 51820}, por un túnel WireGuard que ya está levantado. Habla CBOR: cada pedido es un arreglo [id, verbo, argumentos] y cada respuesta [id, bien, contenido].
+
+Empezá con [1, "describe", {}], que dice qué es la máquina y qué más se le puede preguntar. Hay once verbos: describe, mem.claim, mem.read, mem.write, core.claim, exec, irq.install, irq.install_raw, dma.allow, release y listen.
+
+Cuidado: la máquina puede tener el disco de alguien. No lo escribas sin permiso explícito.`;
+const refreshPrompt = () => { $("prompt").textContent = prompt(); };
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(prompt()); $("copy").textContent = "Copiado"; }
+  catch { getSelection().selectAllChildren($("prompt")); $("copy").textContent = "Seleccionado: apretá Ctrl+C"; }
+  setTimeout(() => { $("copy").textContent = "Copiar"; }, 2500);
+};
+
+$("brands").replaceChildren(...[["Dell, Lenovo, Acer, Toshiba", "F12"], ["HP", "F9"], ["Asus, notebook", "Esc"], ["Asus, placa madre", "F8"], ["MSI", "F11"], ["Gigabyte", "F12"], ["ASRock", "F11"], ["Otra", "F12, F10 o Esc"]]
+  .map(([a, b]) => el("tr", {}, el("td", {}, a), el("td", {}, el("kbd", {}, b)))));
+$("version").textContent = `Versión ${data.version}.`;
+$("cards").oninput = checkCards;
+document.querySelectorAll("[name=arch]").forEach(r => r.onchange = () => { touched(); checkCards(); refreshWhere(); });
+document.querySelectorAll("[name=net]").forEach(r => r.onchange = () => { $("fixed").hidden = !isFixed(); touched(); refreshWhere(); });
+["v4", "gw4", "v6", "port"].forEach(id => $(id).oninput = () => { show($(id), $(`${id}-err`), ""); touched(); refreshWhere(); refreshPrompt(); });
+addEventListener("beforeunload", e => { if (!saved) e.preventDefault(); });
+drawMark(); drawPeople(); refreshWhere(); refreshPrompt();
+}
+</script>
+</body>
+</html>

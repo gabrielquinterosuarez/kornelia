@@ -545,6 +545,38 @@ else
             closed "tunel: ok" || bad "$arch: el WireGuard de Linux no entra, o entra quien no debe"
         fi
     done
+    # --- El instalador -------------------------------------------------------
+    #
+    # Lo unico que usa una persona, asi que se lo prueba como ella: la pagina ya armada,
+    # con clics, y despues **la maquina arrancando con lo que salio de la pagina** y el
+    # WireGuard de Linux entrando con la llave que la pagina invento.
+    step "el instalador arma un pendrive que arranca, y no toca el disco"
+    page="$tmp/instalador.html"
+    if ! command -v node >/dev/null; then
+        unbuildable="$unbuildable\n  - el instalador (falta node)"
+    elif ! python3 installer/build.py "$page"; then
+        bad "no se pudo armar el instalador"
+    else
+        node installer/test.cjs "$page" --usb x86_64 "$tmp/usb" || bad "el instalador"
+        if command -v firefox >/dev/null; then
+            timeout 120 python3 installer/use.py "$page" || bad "usar el instalador"
+        else
+            unbuildable="$unbuildable\n  - usar el instalador con clics (falta firefox)"
+        fi
+        cmp -s "$tmp/usb/EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/release/kernel.efi \
+            || bad "el instalador no lleva el kernel que se compilo"
+        if [ -n "$has_wireguard" ]; then
+            # Un disco con algo de alguien. Una sesion entera despues tiene que estar igual.
+            head -c 16M /dev/urandom >"$tmp/someones.img"
+            before=$(sha256sum <"$tmp/someones.img")
+            DISK="$tmp/someones.img" BLOB="$tmp/usb/blob.bin" run x86_64-instalador 300 \
+                --arch x86_64 --what cores --tunnel "$tmp/usb/cliente.conf"
+            closed "tunel: ok" || bad "no se entra a la maquina con lo que da el instalador"
+            [ "$before" = "$(sha256sum <"$tmp/someones.img")" ] \
+                || bad "el disco de la maquina cambio, y nadie pidio tocarlo"
+        fi
+    fi
+
     # Una placa sin generador de azar, que es lo comun en ARM: no se abre (D32).
     NO_RNG=1 BLOB="$tmp/aarch64-auto.bin" run aarch64-sin-azar 240 --arch aarch64 \
         --what cores --resident

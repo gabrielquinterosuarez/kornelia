@@ -527,6 +527,29 @@ impl<const R: usize> Session<R> {
         self.send(w.done()?).map(|_| ())
     }
 
+    /// Donde esta la pantalla: direccion, ancho, alto y paso entre filas. `None` si la
+    /// maquina no tiene.
+    pub fn screen(&mut self) -> Option<(u64, u32, u32, u32)> {
+        let id = self.id();
+        let mut w = Writer::<REQUEST_ROOM>::new();
+        w.array(3);
+        w.uint(id);
+        w.text("describe");
+        w.map(1);
+        w.text("what");
+        w.array(1);
+        w.text("screen");
+        let mut r = self.send(w.done()?)?;
+        r.find("screen")?;
+        let map = r.rest();
+        let look = |name: &str| {
+            let mut r = Reader::new(map);
+            r.find(name)?;
+            r.uint()
+        };
+        Some((look("base")?, look("width")? as u32, look("height")? as u32, look("stride")? as u32))
+    }
+
     /// A que ritmo sube el contador de la maquina. Cero si no lo dice.
     pub fn hz(&self) -> u64 {
         self.hz

@@ -124,6 +124,19 @@ clave. Sin configurar, o sin de dónde sacar azar, ni arranca. Se compila una so
 un hueco fijo del archivo, sin recompilar. El mismo archivo sirve grabado en el
 disco o como `blob.bin`.
 
+### El instalador
+
+`./installer/build.py` junta todo en **una página**, `target/kornelia-instalador.html`, que
+se abre sin internet en cualquier sistema. Inventa las llaves, arma el pendrive y explica
+cómo arrancar la PC y entrar. Quien instala no compila nada.
+
+```bash
+./scripts/build-payload.sh x86_64 && ./scripts/build-payload.sh aarch64
+cargo build --release -p kernel-x86_64  --target x86_64-unknown-uefi
+cargo build --release -p kernel-aarch64 --target aarch64-unknown-uefi
+./installer/build.py
+```
+
 ## Requisitos
 
 ```bash

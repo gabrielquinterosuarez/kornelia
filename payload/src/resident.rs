@@ -6,6 +6,7 @@
 use crate::driver::Nic;
 use crate::status::{State, Status};
 use crate::mailbox::Mailbox;
+use crate::panel::{Panel, Shown};
 use crate::{entropy, heap, start, SETTINGS};
 use core::hint::black_box;
 use core::ptr::{read_volatile, write_volatile};
@@ -106,6 +107,7 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
     let panics = ask!(status, panics);
     let mut kernel =
         Mailbox::new(ask!(status, mailbox), ask!(status, capacity) as u32, ask!(status, channel));
+    let mut panel = Panel::new(ask!(status, screen));
     let mut turns = 0u64;
     let mut reported = 0;
     let mut stop = false;
@@ -128,7 +130,10 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
         }
         reported = at;
         let got = net.addresses();
-        tell!(status, link, card.has_link() as u32);
+        let link = card.has_link();
+        let connected = net.connected(now());
+        panel.show(at, Shown { link, addresses: got, port: wanted.port, connected });
+        tell!(status, link, link as u32);
         tell!(status, v4, got.v4);
         tell!(status, v4_prefix, got.v4_prefix);
         tell!(status, v6, got.v6);
@@ -139,7 +144,7 @@ unsafe extern "C" fn resident_main(base: u64) -> u64 {
         tell!(status, dropped, card.dropped());
         tell!(status, heard, net.heard);
         tell!(status, trusted, net.trusted);
-        tell!(status, connected, net.connected(now()) as u64);
+        tell!(status, connected, connected as u64);
         tell!(status, conversations, net.conversations());
         tell!(status, turns, turns);
         // Estuvo en pie un minuto: los panicos de antes no cuentan para rendirse.

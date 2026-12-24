@@ -14,6 +14,7 @@ mod entropy;
 mod heap;
 mod launch;
 mod mailbox;
+mod panel;
 mod resident;
 mod start;
 mod status;

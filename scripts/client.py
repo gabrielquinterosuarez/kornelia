@@ -5315,7 +5315,7 @@ def test_protocol_inside(arch, machine, port, timeout, r):
     return failures
 
 
-def test_tunnel(proc, timeout, port, conf, linger, arch):
+def test_tunnel(proc, timeout, port, conf, linger, arch, qmp_path):
     """El WireGuard del kernel de Linux entra, y nadie mas (D31)."""
     failures = []
 
@@ -5338,6 +5338,20 @@ def test_tunnel(proc, timeout, port, conf, linger, arch):
         print(f"  FALLA: no consiguio direccion: {s}")
         return 1
     here = f"127.0.0.1:{port}"
+
+    # Lo que ve quien este parado adelante: la direccion, y que todavia no entro nadie.
+    image = os.path.join(SCRATCH, f"cartel-{os.getpid()}.ppm")
+    where, said = f"{ipaddress.ip_address(s['v4'])}:{s['port']}", []
+    for _ in range(20):
+        if not qmp_screendump(qmp_path, image):
+            said = read_panel(image)
+            if where in said:
+                break
+        time.sleep(0.5)
+    if os.path.exists(image):
+        os.unlink(image)
+    if check(where in said and "Nadie conectado todavia." in said, f"el cartel dice {said}"):
+        print(f"  el cartel de la pantalla dice a donde conectarse: {where}")
 
     # Primero el que no puede: sabe todo menos tener una clave de la lista. Primero para que
     # no se pueda confundir con una conexion que ya estaba.
@@ -5554,6 +5568,33 @@ def read_screen(path):
             out.append(font.get(tuple(bits), "?"))
         lines.append("".join(out).rstrip())
     return lines, colors
+
+
+def read_panel(path):
+    """Lee el cartel que el programa de red le muestra a una persona.
+
+    Donde cae y de que tamano son las letras sale de las mismas cuentas que hace
+    `payload/src/panel.rs`. Es negro sobre blanco, al reves que lo del kernel.
+    """
+    width, _, pixels = read_ppm(path)
+    font = load_font()
+    scale = max(1, min(6, width // 640))
+    left, top = width - 32 * 8 * scale - 16 * scale, 16 * scale
+    lines = []
+    for row in range(1, 13):
+        line = ""
+        for col in range(2, 30):
+            bits = []
+            for y in range(16):
+                value = 0
+                for x in range(8):
+                    at = ((top + (row * 16 + y) * scale) * width
+                          + left + (col * 8 + x) * scale) * 3
+                    value |= (pixels[at] < 128) << (7 - x)
+                bits.append(value)
+            line += font.get(tuple(bits), "?")
+        lines.append(line.rstrip())
+    return [x for x in lines if x]
 
 
 def watch_without_serial(proc, timeout, qmp_path):
@@ -6720,7 +6761,8 @@ def main():
             rc |= test_resident(proc, args.timeout, args.arch, netport, other_end)
         if args.tunnel:
             print("\n== el WireGuard de Linux entra por el tunel (D31) ==")
-            rc |= test_tunnel(proc, args.timeout, netport, args.tunnel, args.linger, args.arch)
+            rc |= test_tunnel(proc, args.timeout, netport, args.tunnel, args.linger, args.arch,
+                              qmp_path)
         if args.persist or args.persist_check:
             titulo = ("comprobar que lo grabado sobrevivio al reinicio"
                       if args.persist_check else "grabar un programa en el disco")

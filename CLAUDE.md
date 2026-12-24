@@ -450,8 +450,8 @@ cubría todavía:
    consigue dirección (IPv4 por DHCP o fija, IPv6 por SLAAC o fija) y escucha un puerto.
    **Y tiene puerta:** un túnel WireGuard, por el que entra el cliente de Linux, y **adentro
    se habla el protocolo** por TCP, que el programa pasa al buzón de `listen`. O sea que una
-   máquina arranca sola y se la maneja por la red, con clave. Falta **el instalador**: la
-   página que escribe las claves y arma el pendrive.
+   máquina arranca sola y se la maneja por la red, con clave. **Y hay instalador**
+   (`installer/`): una página que escribe las claves y arma el pendrive.
 
    **Cuando el blob termina, la ventanilla se cierra**: la copia que queda en el núcleo no
    puede pedir ningún verbo. Todo —placa, memoria, DMA, núcleo— se pide antes (`launch.rs`).
@@ -460,8 +460,10 @@ cubría todavía:
    Ojo con el cifrado: las bibliotecas eligen solas la versión con registros anchos si el
    procesador los tiene, y acá no los habilitó nadie. `build-payload.sh` fuerza las portables.
 
-   Queda sin resolver **cómo se entera uno de la dirección** que le dio DHCP: el programa no
-   tiene por dónde hablar, y hoy se lee de su memoria por el cable (`client.py --resident`).
+   La dirección que le dio DHCP la muestra en la pantalla (`panel.rs`), que es lo único de este
+   proyecto escrito para una persona: por eso va en español.
+
+   Falta **USB**: guardar datos en el pendrive, y usar adaptadores de red USB.
 2. **Correrlo en una máquina de verdad.** Todo lo que dice este archivo está comprobado en
    QEMU y nada en silicio. Lo que se sabía que iba a fallar está arreglado; falta lo que
    no se sabe.

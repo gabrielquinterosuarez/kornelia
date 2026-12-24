@@ -63,6 +63,9 @@ No es el kernel (D4): usa sólo los once verbos.
   sacarlo, la red no se abre.
 - **Trae drivers para cientos de placas de red** (D33): los de iPXE, sin modificar. Carga
   sólo el que corresponde, y si no hay ninguno dice qué placa es.
+- **Muestra en la pantalla a qué dirección conectarse**, con un cartel.
+- **Hay instalador**: una página que se abre sin internet, inventa las llaves y arma el
+  pendrive. Se comprueba que la máquina arranque con lo que da, y que el disco quede igual.
 - Un paquete que lo haga entrar en pánico no lo deja muerto: **se levanta solo**. Y los dos
   que se sabe que tiran a la biblioteca de red ni le llegan.
 

@@ -78,4 +78,6 @@ pub struct Status {
     pub mailbox: u64,
     pub capacity: u64,
     pub channel: verbs::kernel::Channel,
+    /// Donde mostrarle a una persona a que direccion conectarse.
+    pub screen: crate::panel::Screen,
 }

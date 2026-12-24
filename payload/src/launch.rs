@@ -8,7 +8,7 @@
 //! **Despues ya no se puede pedir nada.** La ventanilla por la que se le piden verbos al
 //! kernel se cierra cuando esto termina, asi que la copia tiene que tener todo.
 
-use crate::{driver, heap, resident, start, status};
+use crate::{driver, heap, panel, resident, start, status};
 use payload::drivers::Pack;
 use payload::random::Random;
 use payload::settings::Door;
@@ -177,6 +177,9 @@ pub fn launch(base: u64, door: &Door) -> Result<u64, Failed> {
     first.mailbox = mailbox.start;
     first.capacity = CAPACITY as u64;
     first.channel = channel;
+    if let Some((base, width, height, stride)) = k.screen() {
+        first.screen = panel::Screen { base, width, height, stride, reserved: 0 };
+    }
     // El azar, estirado a una semilla. Lo del instalador se mezcla y no cuenta: es lo
     // mismo en todos los arranques.
     let mut random = Random::new(door.seed);
