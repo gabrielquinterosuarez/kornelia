@@ -124,6 +124,10 @@ clave. Sin configurar, o sin de dónde sacar azar, ni arranca. Se compila una so
 un hueco fijo del archivo, sin recompilar. El mismo archivo sirve grabado en el
 disco o como `blob.bin`.
 
+Trae drivers para cientos de placas de red, y si ninguno sirve alcanza con enchufar un
+**adaptador de red USB**. Lo que el agente quiera conservar al apagar lo **guarda en el
+pendrive**, en un archivo que se llama `KORNELIA.DAT`: es lo único que se escribe ahí (D34).
+
 ### El instalador
 
 `./installer/build.py` junta todo en **una página**, `target/kornelia-instalador.html`, que
@@ -142,7 +146,7 @@ cargo build --release -p kernel-aarch64 --target aarch64-unknown-uefi
 ```bash
 rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
 sudo apt install qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64
-sudo apt install wireguard-tools    # para que el portón pruebe el túnel; sin eso lo dice
+sudo apt install wireguard-tools dosfstools   # para probar el túnel y el pendrive; sin eso lo dice
 ```
 
 Para compilar `blob/` y `payload/` hacen falta además los dos targets de bare-metal,
@@ -343,14 +347,11 @@ equivocada leyendo lo de arriba.
 - **No hay un `blob.bin` versionado en el repo.** Y no debería haberlo: D20 dice
   que el blob es reemplazable, borrable e ignorable. Se compila con
   `./scripts/build-blob.sh`.
-- **El driver de red vive del lado del cliente, en Python.** El de NVMe ya está
-  también adentro del blob; el de red todavía no. O sea que **una máquina no
-  arranca con red sola**: para eso hay que mudarlo, que es lo que sigue.
-- **Un solo modelo de placa de red.** El driver es para la Intel 82540EM, porque
-  una placa de red no se puede manejar por clase como un NVMe: `02.00.00` sólo
-  quiere decir "ethernet" y abajo de esa clase cada modelo tiene registros que no
-  se parecen en nada. D20 ya lo anticipaba al hablar de "una lista conocida": la
-  lista existe porque no hay forma de no tenerla.
+- **Casi ningún driver de red se vio andar acá.** Son los de iPXE, donde andan, pero QEMU
+  emula unas pocas placas y un solo adaptador USB. [`drivers/README.md`](drivers/README.md)
+  dice cuáles se probaron.
+- **No hay Wi-Fi.** Tiene que ser por cable, o por un adaptador de cable USB.
+- **Lo que se guarda en el pendrive no va cifrado.** Quien lo tenga lo lee.
 - **Se auditó entero** el 2026-12-16: [`docs/AUDITORIA.md`](docs/AUDITORIA.md) dice qué
   se encontró, y qué quedó escrito sin poder probarse en QEMU.
 - **No hay INTx**, el camino viejo de interrupciones de PCI. Saber qué cable le
@@ -374,12 +375,10 @@ privilegio que declara, y si falla recibe el fault como dato.
 Lo que sigue no es el kernel: es **llenar el espacio que el kernel deja vacío**
 (P2).
 
-1. **Mudar el driver de red al blob.** El de NVMe ya está adentro y con eso el
-   blob es un cargador: trae del disco un payload tan grande como haga falta. La
-   red va en ese payload, no en el blob. Es lo que haría que una máquina arranque
-   con red **sin que haya nadie del otro lado del cable**.
-2. **Correrlo en una máquina de verdad**, que es lo que va a decir cuánto de todo
+1. **Correrlo en una máquina de verdad**, que es lo que va a decir cuánto de todo
    esto era cierto y cuánto era QEMU siendo amable.
+2. **Encerrar a los drivers.** Hoy corren con privilegio, así que no se puede cargar uno de
+   cualquiera. Es lo que falta para que los agentes puedan compartir los que escriban.
 
 ## Licencia
 
@@ -387,7 +386,7 @@ Doble MIT ([LICENSE-MIT](LICENSE-MIT)) o Apache-2.0
 ([LICENSE-APACHE](LICENSE-APACHE)), a elección — que es la convención del
 ecosistema Rust.
 
-**Menos `drivers/`, que es GPL**: son los drivers de red de iPXE. El programa que
+**Menos `drivers/`, que es GPL**: son los drivers de red y el USB de iPXE. El programa que
 atiende por red los lleva adentro, así que ese archivo, ya armado, se distribuye bajo
 la GPL. El kernel no lleva nada de ahí. Ver [`drivers/README.md`](drivers/README.md).
 

@@ -503,6 +503,13 @@ else
     else
         unbuildable="$unbuildable\n  - el tunel contra el WireGuard de Linux (falta el paquete wireguard-tools, o permiso para armar una red aparte)"
     fi
+    # Y los pendrives los formatea y los revisa alguien que no es este proyecto.
+    has_vfat=""
+    if (PATH="$PATH:/usr/sbin:/sbin"; command -v mkfs.vfat && command -v fsck.vfat) >/dev/null; then
+        has_vfat=1
+    else
+        unbuildable="$unbuildable\n  - guardar en un pendrive (falta el paquete dosfstools)"
+    fi
     for arch in x86_64 aarch64; do
         if ! ./scripts/build-payload.sh "$arch" >/dev/null 2>&1; then
             bad "$arch: no se pudo compilar payload/"
@@ -569,8 +576,20 @@ else
             # Un disco con algo de alguien. Una sesion entera despues tiene que estar igual.
             head -c 16M /dev/urandom >"$tmp/someones.img"
             before=$(sha256sum <"$tmp/someones.img")
-            DISK="$tmp/someones.img" BLOB="$tmp/usb/blob.bin" run x86_64-instalador 300 \
-                --arch x86_64 --what cores --tunnel "$tmp/usb/cliente.conf"
+            # Y la maquina arranca **del pendrive**, que es lo que hace la de una persona.
+            # Sin mkfs.vfat no hay con que armarlo, y va por la carpeta de siempre.
+            if [ -n "$has_vfat" ]; then
+                ./scripts/make-stick.py "$tmp/installed.img" --room 0 \
+                    EFI/BOOT/BOOTX64.EFI="$tmp/usb/EFI/BOOT/BOOTX64.EFI" \
+                    blob.bin="$tmp/usb/blob.bin" KORNELIA.DAT="$tmp/usb/KORNELIA.DAT"
+                DISK="$tmp/someones.img" STICK="$tmp/installed.img" STICK_BOOT=1 \
+                    run x86_64-instalador 300 --arch x86_64 --what cores --store \
+                    --tunnel "$tmp/usb/cliente.conf"
+                closed "guardado: ok" || bad "no se guarda en el pendrive que arma el instalador"
+            else
+                DISK="$tmp/someones.img" BLOB="$tmp/usb/blob.bin" run x86_64-instalador 300 \
+                    --arch x86_64 --what cores --tunnel "$tmp/usb/cliente.conf"
+            fi
             closed "tunel: ok" || bad "no se entra a la maquina con lo que da el instalador"
             [ "$before" = "$(sha256sum <"$tmp/someones.img")" ] \
                 || bad "el disco de la maquina cambio, y nadie pidio tocarlo"
@@ -595,7 +614,7 @@ else
     settle() {
         local i
         for i in "${!waiting[@]}"; do
-            wait "${waiting[$i]}" || bad "${names[$i]}: la placa no anda (queda en $LOGS)"
+            wait "${waiting[$i]}" || bad "${names[$i]}: no anda (queda en $LOGS)"
         done
         waiting=()
         names=()
@@ -609,6 +628,74 @@ else
         [ "${#waiting[@]}" -lt 3 ] || settle
     done
     settle
+
+    # --- USB (D34) -----------------------------------------------------------
+    #
+    # Lo que se guarda en el pendrive tiene que seguir en **otro arranque**, y del pendrive
+    # no puede haber cambiado nada mas: eso lo dice `make-stick.py --compare`, que no lee el
+    # FAT con el codigo que se prueba, y despues `fsck.vfat`.
+    step "guarda en el pendrive, y sale a la red por un adaptador USB (D34)"
+    # usb <nombre> <arquitectura> <marca> <NOMBRE=valor...> -- <argumentos del cliente...>
+    usb() {
+        local name=$1 arch=$2 want=$3 log vars=()
+        shift 3
+        while [ "$1" != -- ]; do vars+=("$1"); shift; done
+        shift
+        log="$LOGS/$arch-usb-$name.log"
+        env WORK="$tmp/$arch-usb-$name" BLOB="$tmp/$arch-auto.bin" "${vars[@]}" timeout 240 \
+            python3 -u ./scripts/client.py --arch "$arch" --what cores "$@" >"$log" 2>&1 \
+            && grep -qxFe "  $want" "$log"
+    }
+    stick() {
+        local boot=BOOTX64
+        [ "$1" = x86_64 ] || boot=BOOTAA64
+        ./scripts/make-stick.py "$2" --room 16 \
+            "EFI/BOOT/$boot.EFI=target/$1-unknown-uefi/release/kernel.efi" \
+            "blob.bin=$tmp/$1-auto.bin"
+    }
+    kept() {
+        local arch=$1 image="$tmp/$1-kept.img"
+        stick "$arch" "$image" && cp "$image" "$image.before" \
+            && usb guardar "$arch" "guardado: ok" STICK="$image" -- --store \
+            && usb guardado "$arch" "sigue ahi despues de reiniciar: ok" STICK="$image" -- --stored \
+            && ./scripts/make-stick.py --compare "$image.before" "$image"
+    }
+    also() {
+        names+=("$1")
+        shift
+        "$@" &
+        waiting+=($!)
+        [ "${#waiting[@]}" -lt 3 ] || settle
+    }
+    # El desenchufe no se puede probar en ARM con un QEMU viejo: se cuelga QEMU, no la maquina.
+    qemu_major() { "$1" --version | grep -oE 'version [0-9]+' | grep -oE '[0-9]+'; }
+    # `usb-net` habla RNDIS y ECM: es el unico adaptador que QEMU emula.
+    for arch in x86_64 aarch64; do
+        also "$arch-usb-red" usb red "$arch" "residente: ok" NIC=usb-net -- --resident
+        also "$arch-usb-red-router" usb red-router "$arch" "residente: ok" NIC=usb-net \
+            BLOB="$tmp/$arch-router.bin" -- --resident --own-cable
+        if [ -n "$has_vfat" ]; then
+            also "$arch-usb-guardar" kept "$arch"
+            for kind in boot hub ehci plug; do stick "$arch" "$tmp/$arch-$kind.img"; done
+            also "$arch-usb-arranque" usb arranque "$arch" "guardado: ok" \
+                STICK="$tmp/$arch-boot.img" STICK_BOOT=1 NIC=usb-net -- --store
+            also "$arch-usb-hub" usb hub "$arch" "guardado: ok" STICK="$tmp/$arch-hub.img" HUB=1 -- --store
+            also "$arch-usb-ehci" usb ehci "$arch" "guardado: ok" \
+                STICK="$tmp/$arch-ehci.img" USBHOST=usb-ehci -- --store
+            if [ "$arch" = x86_64 ] || [ "$(qemu_major qemu-system-aarch64)" -ge 11 ]; then
+                also "$arch-usb-enchufar" usb enchufar "$arch" "enchufar y desenchufar: ok" \
+                    STICK="$tmp/$arch-plug.img" NIC=usb-net -- --plug
+            else
+                unbuildable="$unbuildable\n  - aarch64 desenchufando USB (QEMU 11)"
+            fi
+        fi
+    done
+    settle
+    if [ -n "$has_wireguard" ]; then
+        NIC=usb-net BLOB="$tmp/x86_64-tunnel.bin" run x86_64-usb-tunel 300 --arch x86_64 \
+            --what cores --tunnel "$tmp/x86_64-client.conf"
+        closed "tunel: ok" || bad "x86_64: el WireGuard de Linux no entra por un adaptador USB"
+    fi
 
     # Y cuando **no** tiene que arrancar. Sin configurar, con algo que no se entiende, y
     # sin un nucleo libre: que lo diga, y que la maquina siga.

@@ -56,19 +56,32 @@ impl<'a> Pack<'a> {
 
     pub fn for_card(&self, card: u32) -> Option<Driver<'a>> {
         for i in 0..self.drivers {
-            let entry = HEADER + i * ENTRY;
-            let field = |n: usize| Some(word(self.bytes, entry + 16 + n * 4)? as usize);
-            let (first, count) = (field(2)?, field(3)?);
-            if !self.cards.get(first..first.checked_add(count)?)?.contains(&card) {
-                continue;
+            let (first, count) = (self.field(i, 2)?, self.field(i, 3)?);
+            if self.cards.get(first..first.checked_add(count)?)?.contains(&card) {
+                return self.driver(i);
             }
-            let at = field(0)?;
-            return Some(Driver {
-                name: self.bytes.get(entry..entry + 16)?.try_into().ok()?,
-                image: self.bytes.get(at..at.checked_add(field(1)?)?)?,
-            });
         }
         None
+    }
+
+    /// El que se llama asi. Es como se busca el de USB, que no va por modelo.
+    pub fn named(&self, name: &str) -> Option<Driver<'a>> {
+        (0..self.drivers).filter_map(|i| self.driver(i)).find(|d| {
+            let (this, rest) = d.name.split_at(name.len().min(16));
+            this == name.as_bytes() && rest.iter().all(|b| *b == 0)
+        })
+    }
+
+    fn field(&self, driver: usize, n: usize) -> Option<usize> {
+        Some(word(self.bytes, HEADER + driver * ENTRY + 16 + n * 4)? as usize)
+    }
+
+    fn driver(&self, i: usize) -> Option<Driver<'a>> {
+        let (entry, at) = (HEADER + i * ENTRY, self.field(i, 0)?);
+        Some(Driver {
+            name: self.bytes.get(entry..entry + 16)?.try_into().ok()?,
+            image: self.bytes.get(at..at.checked_add(self.field(i, 1)?)?)?,
+        })
     }
 }
 
@@ -111,6 +124,9 @@ mod tests {
         assert_eq!(p.for_card(0x10D3_8086).unwrap().image, b"AAAA");
         assert_eq!(p.for_card(0x8168_10EC).unwrap().image, b"BBBBBBBB");
         assert_eq!(p.for_card(0x1234_5678), None);
+        assert_eq!(p.named("second__________").unwrap().image, b"BBBBBBBB");
+        assert_eq!(p.named("second"), None);
+        assert_eq!(p.named(""), None);
     }
 
     #[test]
@@ -127,6 +143,7 @@ mod tests {
                     for card in [0x100E_8086, 0x8168_10EC, bad] {
                         let _ = p.for_card(card);
                     }
+                    let _ = p.named("nobody");
                 }
             }
         }

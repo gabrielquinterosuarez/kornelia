@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compila los drivers de red de iPXE y los junta en un paquete (D33).
+"""Compila los drivers de iPXE y los junta en un paquete (D33, D34).
 
     ./drivers/build.py x86_64  [salida]
     ./drivers/build.py aarch64 [salida]
 
 Cada driver sale a un binario plano que se carga solo, y el paquete es un indice de que
-placas maneja cada uno, seguido de los binarios. El formato esta abajo, en `pack`, y del
+placas maneja cada uno, seguido de los binarios. El de USB va por su nombre: a un controlador
+se lo reconoce por lo que hace, y lo enchufado lo busca el mismo. El formato esta abajo, en `pack`, y del
 otro lado lo lee `payload/src/drivers.rs`.
 
 Los drivers **no se tocan**: se compilan como los escribio iPXE, y lo que les falta abajo lo
@@ -46,6 +47,33 @@ BROKEN = {
 }
 
 
+# El USB: el controlador, los hubs, los discos y los adaptadores de red, que son los del final.
+# Falta el del iPhone: para dejarlo entrar hay que tener encima una biblioteca de cifrado entera.
+USB = ["drivers/bus/usb.c", "drivers/usb/xhci.c", "drivers/usb/ehci.c", "drivers/usb/usbhub.c",
+       "drivers/usb/usbblk.c", "drivers/block/scsi.c", "core/blockdev.c", "core/interface.c",
+       "core/xfer.c", "core/xferbuf.c", "core/refcnt.c", "core/base16.c",
+       "drivers/bus/cdc.c", "drivers/usb/usbnet.c", "net/rndis.c", "drivers/net/smscusb.c",
+       "drivers/net/ecm.c", "drivers/net/ncm.c", "drivers/net/acm.c", "drivers/net/axge.c",
+       "drivers/net/dm96xx.c", "drivers/net/lan78xx.c", "drivers/net/smsc75xx.c",
+       "drivers/net/smsc95xx.c"]
+
+# Lo que se cambia **al compilar**. El archivo queda como vino. Si una version nueva de iPXE lo
+# escribe distinto, esto falla y hay que mirarlo.
+ADAPTED = {
+    # clang no lo entiende: un arreglo de largo variable adentro de una estructura. Un texto de
+    # USB no mide mas que esto: su largo entra en un byte.
+    "drivers/bus/usb.c": ("uint16_t character[len];", "uint16_t character[127];"),
+    # Le pide al disco como le fue **mientras todavia le esta mandando los datos**. La norma
+    # dice que primero va todo, y el disco que la sigue contesta con un error: no se podia
+    # escribir mas de 8 KiB. iPXE casi no escribe, y no se habra notado.
+    "drivers/usb/usbblk.c": ("\tusbblk_in_refill ( usbblk );",
+                             "\tif ( ( usbblk->cmd.offset >= usbblk->cmd.scsi.data_out.len ) &&\n"
+                             "\t     ( usbblk->cmd.scsi.data_out.len == 0 ||\n"
+                             "\t       usbblk->out.fill == 0 ) )\n"
+                             "\t\tusbblk_in_refill ( usbblk );"),
+}
+
+
 def is_driver(text):
     """Los que declaran su tabla de placas.
 
@@ -76,9 +104,16 @@ def compile_one(arch, source, out):
     """Devuelve el objeto, o `None` si no compila para esta arquitectura."""
     name = str(source).replace("/", "_").removesuffix(".c")
     obj = out / f"{name}.o"
-    known = source.stem.replace("-", "_")
+    known, beside = source.stem.replace("-", "_"), source.parent
+    if change := ADAPTED.get(str(source)):
+        text = (SRC / source).read_text()
+        if text.count(change[0]) != 1:
+            raise SystemExit(f"{source} ya no dice {change[0]!r}: revisar ADAPTED")
+        source = out / f"{name}.c"
+        source.write_text(text.replace(*change))
     done = subprocess.run(
-        ["clang", *flags(arch), f"-DOBJECT={known}", "-c", "-o", str(obj), str(source)],
+        ["clang", *flags(arch), f"-DOBJECT={known}", f"-iquote{beside}", "-c", "-o",
+         str(obj), str(source)],
         cwd=SRC, capture_output=True, text=True)
     if done.returncode:
         obj.unlink(missing_ok=True)
@@ -170,10 +205,16 @@ def main():
     shim, why = compile_one(arch, SHIM / "shim.c", out)
     if not shim:
         raise SystemExit(f"no compila shim.c: {why}")
+    usb_shim, why = compile_one(arch, SHIM / "usbhost.c", out)
+    if not usb_shim:
+        raise SystemExit(f"no compila usbhost.c: {why}")
 
     # Es driver el que trae la tabla de placas. El resto es lo que los drivers comparten.
     drives = lambda s: is_driver((SRC / s).read_text(errors="replace"))
-    objects = [str(o) for _, o, _ in made if o]
+    usb = [(s, o, why) for s, o, why in made if str(s) in USB]
+    if broken := [f"{s}: {why}" for s, o, why in usb if not o] or len(usb) != len(USB):
+        raise SystemExit(f"el USB no esta entero: {broken}")
+    objects = [str(o) for s, o, _ in made if o and str(s) not in USB]
     library = out / "all.a"
     subprocess.run(["ar", "rcs", str(library), *objects], check=True)
     linker, flat = tool("rust-lld"), flattener()
@@ -184,7 +225,12 @@ def main():
             return source, None, why
         if not obj:
             return source, None, why
-        elf = out / f"{source.stem}.elf"
+        name, image, elf = join(source.stem, [obj, shim])
+        return source, image and (name, image, ids_of(elf, image)), None if image else elf
+
+    def join(name, parts):
+        """Enlaza un binario. Devuelve el nombre, los bytes y el ELF; o que le falta."""
+        elf = out / f"{name}.elf"
         done = subprocess.run(
             [linker, "-flavor", "gnu", "-m", ARCHES[arch]["emulation"], "-pie",
              "--no-dynamic-linker", "-Bsymbolic", "--gc-sections", "-znorelro", "-ztext",
@@ -192,27 +238,31 @@ def main():
              # traiga. No se usa: es solo una forma de nombrarlo.
              *(f"--defsym=obj_{x}=0" for x in ("pci", "legacy", "ethernet")),
              "--error-limit=0", "-T", str(SHIM / "driver.ld"), "-e", "kornelia_start",
-             "-o", str(elf), str(obj), str(shim), str(library)],
+             "-o", str(elf), *map(str, parts), str(library)],
             capture_output=True, text=True)
         if done.returncode:
             missing = set(re.findall(r"undefined (?:hidden )?symbol: (\S+)", done.stderr))
-            return source, None, f"le falta: {' '.join(sorted(missing)) or done.stderr[:200]}"
+            return name, None, f"le falta: {' '.join(sorted(missing)) or done.stderr[:200]}"
         try:
             image, _ = flat.flatten(str(elf), program=True, raw=True)
         except SystemExit as e:
-            return source, None, str(e)
-        return source, (source.stem, image, ids_of(elf, image)), None
+            return name, None, str(e)
+        return name, image, elf
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        linked = list(pool.map(link, [m for m in made if drives(m[0])]))
+        linked = list(pool.map(link, [m for m in made if str(m[0]) not in USB
+                                         and drives(m[0])]))
     good = [d for _, d, _ in linked if d and d[2]]
+    _, image, why = join("usb", [o for _, o, _ in usb] + [usb_shim])
+    if not image:
+        raise SystemExit(f"el USB no se enlaza: {why}")
     for source, _, why in linked:
         if why:
             print(f"  afuera en {arch}: {source.name}: {why}")
-    result.write_bytes(pack(good))
+    result.write_bytes(pack(good + [("usb", image, [])]))
     cards = len({i for _, _, mine in good for i in mine})
     print(f"{arch}: {result} ({result.stat().st_size} bytes): {len(good)} drivers,"
-          f" {cards} placas")
+          f" {cards} placas, y USB")
 
 
 if __name__ == "__main__":

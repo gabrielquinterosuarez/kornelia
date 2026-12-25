@@ -1,4 +1,4 @@
-# Los drivers de red (D33)
+# Los drivers de red y el USB (D33, D34)
 
 Son los de [iPXE](https://ipxe.org), **sin modificar**. `ipxe/VERSION` dice de que version.
 
@@ -53,6 +53,27 @@ enlazan, y **nadie los vio andar aca**. En iPXE andan; lo que puede fallar es la
 | `virtio-net` | 2 | virtio 1.0 |
 | `vmxnet3` | 1 | vmxnet3 |
 | `vxge_main` | 1 |  |
+
+### USB
+
+Va todo en un binario, `usb`, que se carga una vez por controlador.
+
+| Qué | Cuáles | Probado con |
+|---|---|---|
+| Controlador | xHCI (USB 3), EHCI (USB 2) | los dos que emula QEMU |
+| Hub | todos | el de QEMU |
+| Disco | los que hablan *Bulk-Only* y SCSI, que son casi todos los pendrives | el de QEMU |
+| Adaptador de red genérico | CDC-ECM, CDC-NCM, RNDIS | el de QEMU, por uno solo de los tres |
+| ASIX | AX88179, AX88178A y los que lo llevan adentro |  |
+| Davicom | DM96xx |  |
+| Microchip/SMSC | LAN75xx, LAN95xx, LAN78xx |  |
+
+No van: los controladores USB 1 sueltos (UHCI), y compartir la red de un iPhone, que pide una
+biblioteca de cifrado entera.
+
+`ADAPTED`, en `build.py`, tiene los dos cambios que se le hacen a iPXE **al compilar**. El
+archivo de `ipxe/` queda como vino, y si una versión nueva ya no tiene lo que se cambia, el
+paquete no se arma y lo dice.
 
 Las Intel de servidores (82576) se probaron y no consiguen enlace en QEMU. El driver espera
 que la placa lo negocie sola despues de resetearse, y la emulada no lo hace. Puede ser eso o

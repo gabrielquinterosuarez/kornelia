@@ -29,21 +29,37 @@ pub struct Found {
     pub config: u64,
 }
 
-/// Recorre PCIe y devuelve el primero que sea lo que se busca, ya prendido.
-///
-/// **No alcanza con mirar el primer bus.** En una maquina de verdad los aparatos
-/// suelen colgar de un puente, en un bus propio, y en el cero no hay ninguno. Se empieza
-/// por el primero y cada puente que aparece suma el que tiene del otro lado.
-///
-/// Y si asi no aparece, los demas. Una maquina grande tiene **varias raices**, y a
-/// las otras no se llega por ningun puente de esta: cuales son lo dice ACPI en un
-/// lenguaje que no se interpreta, asi que se miran todos. Cuesta, y por eso va
-/// segundo.
+/// El primero que sea lo que se busca, ya prendido.
 pub fn find<const R: usize>(
     k: &mut Session<R>,
     pcie: &Bus,
     wanted: &Wanted<'_>,
 ) -> Option<Found> {
+    let mut first = None;
+    each(k, pcie, wanted, |found| {
+        first = Some(found);
+        false
+    });
+    first
+}
+
+/// Recorre PCIe y entrega los que sean lo que se busca, ya prendidos, hasta que el que los
+/// recibe diga que no quiere mas.
+///
+/// **No alcanza con mirar el primer bus.** En una maquina de verdad los aparatos
+/// suelen colgar de un puente, en un bus propio, y en el cero no hay ninguno. Se empieza
+/// por el primero y cada puente que aparece suma el que tiene del otro lado.
+///
+/// Y si asi no aparece ninguno, los demas. Una maquina grande tiene **varias raices**, y a
+/// las otras no se llega por ningun puente de esta: cuales son lo dice ACPI en un
+/// lenguaje que no se interpreta, asi que se miran todos. Cuesta, y por eso va
+/// segundo.
+pub fn each<const R: usize>(
+    k: &mut Session<R>,
+    pcie: &Bus,
+    wanted: &Wanted<'_>,
+    mut take: impl FnMut(Found) -> bool,
+) {
     // Que buses falta mirar, un bit cada uno. Cuatro numeros y no un arreglo: son
     // 256 bits, y poner un arreglo en cero puede terminar en un `memset`, que en
     // un blob no existe.
@@ -61,10 +77,11 @@ pub fn find<const R: usize>(
 
     let mut bus = pcie.first;
     let mut everywhere = false;
+    let mut any = false;
     loop {
         if bus > pcie.last {
-            if everywhere {
-                return None;
+            if everywhere || any {
+                return;
             }
             everywhere = true;
             bus = pcie.first;
@@ -80,7 +97,8 @@ pub fn find<const R: usize>(
             bus += 1;
             continue;
         }
-        let cfg = k.claim_at(pcie.base + (bus - pcie.first) * BUS_WINDOW, BUS_WINDOW)?;
+        let at = pcie.base + (bus - pcie.first) * BUS_WINDOW;
+        let Some(cfg) = k.claim_at(at, BUS_WINDOW) else { return };
         let mut slot = 0u64; // dispositivo y funcion juntos
         while slot < 256 {
             let at = slot << 12;
@@ -99,10 +117,14 @@ pub fn find<const R: usize>(
                 // Que responda a accesos de memoria y que pueda ser maestro del
                 // bus: sin lo segundo no puede leer lo que se le deja en RAM.
                 k.write_u16(cfg.handle, at + 4, 0x0006);
-                let window = bar0(k, cfg.handle, at);
-                k.release(cfg.handle);
                 let config = pcie.base + (bus - pcie.first) * BUS_WINDOW + at;
-                return Some(Found { bdf: bus << 8 | slot, window: window?, model: who, config });
+                if let Some(window) = bar0(k, cfg.handle, at) {
+                    any = true;
+                    if !take(Found { bdf: bus << 8 | slot, window, model: who, config }) {
+                        k.release(cfg.handle);
+                        return;
+                    }
+                }
             }
             if header & 0x7F == 1 {
                 // Un puente: del otro lado hay un bus, y su numero lo dice el.

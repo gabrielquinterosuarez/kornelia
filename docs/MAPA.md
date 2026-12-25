@@ -10,7 +10,7 @@
 | `blob/` | `blob.bin`: la distribución reemplazable de D19/D20. **No es el kernel** — es código del agente pre-armado, y sólo puede pedirle cosas a la máquina por los once verbos. | Sale a **binario plano**, no a un ejecutable: sin GOT y sin `.bss`, con la entrada en el byte cero. Lo comprueba `blob/blob.ld`. |
 | `payload/` | El programa que va a atender por red (D31). **Tampoco es el kernel.** | Binario plano también, pero **con** GOT y `.bss`: se corrige las direcciones solo al arrancar (`start.rs`), y por eso puede llevar bibliotecas. Es el único que tiene dependencias externas. |
 | `verbs/` | Cómo le pide verbos al kernel el código que corre adentro. Lo usan `blob/` y `payload/`. | Sin dependencias: termina adentro del blob. |
-| `drivers/` | Los drivers de red, en C: los de iPXE sin tocar (`ipxe/`) y la capa que los sostiene (`shim/`) (D33). | **GPL.** No es un crate: lo compila `drivers/build.py` con `clang`, y sale un paquete que va pegado atrás de `payload/`. |
+| `drivers/` | Los drivers de red y el USB, en C: los de iPXE sin tocar (`ipxe/`) y la capa que los sostiene (`shim/`) (D33, D34). | **GPL.** No es un crate: lo compila `drivers/build.py` con `clang`, y sale un paquete que va pegado atrás de `payload/`. |
 | `installer/` | La página que arma el pendrive: **lo único que usa una persona**. | Un solo HTML que anda sin internet. `core.js` es lo que no se ve (claves, configuración, ZIP), `index.html` la página, `build.py` los junta con el kernel y el programa. La prueban `test.cjs` y `use.py`, que la usa con clics. |
 | `kernel-core/` | Todo lo portable: protocolo, reclamos, faults, mapa de memoria, ACPI y device tree. | **Cero `asm!`, cero `target_arch`, y no puede nombrar a `boot-uefi`** (D23/D24). |
 | `boot-uefi/` | Cómo se le pide la máquina al firmware. Compartido por las dos arquitecturas. | Sin `asm!`: UEFI no varía por arquitectura. |
@@ -39,6 +39,7 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
 | Lo que va adentro del blob | `blob/src/main.rs` (qué hace) + `blob/src/nvme.rs` (el driver de disco) + `verbs/src/kernel.rs` (cómo le pide verbos) + `verbs/src/pcie.rs` (encontrar un aparato) + `verbs/src/gate.rs` (las dos puertas) + `blob/blob.ld` (cómo se arma). Se compila con `./scripts/build-blob.sh <arch>`. |
 | El azar del firmware (D32) | `boot-uefi/src/lib.rs::find_randomness` (pedirlo) + `kernel-core/src/randomness.rs` (entregarlo una vez). |
 | El programa de red (D31) | `payload/src/main.rs` (qué hace) + `start.rs` (las dos entradas, y cómo se corrige) + `launch.rs` (pide todo y deja una copia en un núcleo propio) + `resident.rs` (la copia que atiende) + `driver.rs` (cargar el driver de la placa) + `drivers.rs` (elegirlo del paquete) + `net.rs` (direcciones y puerto) + `tunnel.rs` (WireGuard) + `inside.rs` (la red de adentro del túnel, y TCP) + `relay.rs` (entre la conversación y el buzón) + `mailbox.rs` (el buzón de `listen`, del lado del agente) + `random.rs` y `entropy.rs` (el azar, D32) + `heap.rs` + `filter.rs` (lo que no se le pasa a la pila de red) + `status.rs` (lo que cuenta de sí mismo) + `panel.rs` (el cartel que muestra la dirección en la pantalla; `installer/` dibuja el mismo) + `settings.rs` (el hueco que llena el instalador) + `selftest.rs` + `payload.ld`. Lo que no toca la máquina se prueba con `cargo test -p payload --lib`. Se compila con `./scripts/build-payload.sh <arch>` y se configura, sin recompilar, con `./scripts/fill-settings.py`. |
+| El USB y lo que se guarda (D34) | `drivers/shim/usbhost.c` (qué hay enchufado, y leer y escribir un disco) + `payload/src/store.rs` (en qué sectores está `KORNELIA.DAT`) + `keeper.rs` (el mostrador donde se pide) + `cards.rs` (con qué placa se sale). Del otro lado, la clase `Storage` de `client.py`, y `scripts/make-stick.py`, que arma el pendrive de prueba. |
 | El blob de arranque | `boot-uefi/src/lib.rs::load_blob` (traerlo del disco) + `kernel-core/src/lib.rs::run_blob` (ventana de rescate y ejecución) + `protocol.rs::open_blob_gate` (con qué le pide cosas al kernel). |
 | Un driver del agente (NVMe, red) | `scripts/client.py`. **No son del kernel** (D4): usan sólo los once verbos y viven del lado del cliente. Buscar la clase `Nvme` o la clase `E1000`. |
 | El transporte de D5 | `scripts/client.py`: `transport_program` (el bucle, en código máquina) y la clase `Asm` que lo ensambla. El buzón que usa es `kernel-core/src/channel.rs`. |
@@ -65,6 +66,9 @@ Lo verifica `./scripts/check-boundary.sh`, dentro del portón.
    cable cuyo otro extremo es el cliente, que le manda lo que podría mandarle cualquiera. Y la
    puerta, contra **el WireGuard del kernel de Linux**, en una red aparte que no pide ser
    administrador (`wireguard-tools`).
+   Y el **USB**: guardar, reiniciar y encontrarlo; que del pendrive no haya cambiado nada más;
+   arrancar de él; con un hub, con el controlador viejo, sacándolo a mitad de una escritura; y
+   salir a la red por un adaptador (`dosfstools`).
 8. **El blob se carga, corre, le habla al kernel y se puede cancelar** (D18), en las dos.
 9. **Y aarch64 arranca una vez más sin ACPI**, para que se describa por device
    tree. Ahí se le exige el IOMMU contra un aparato de verdad, que es la prueba

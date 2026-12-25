@@ -31,7 +31,7 @@ líneas. Escribí en español. Los comentarios del código van en español.
 
 ## Decisiones ya tomadas
 
-**33 decisiones (D1–D33) están cerradas en `docs/DISENO.md`, cada una con su
+**34 decisiones (D1–D34) están cerradas en `docs/DISENO.md`, cada una con su
 justificación. No las reabras sin motivo nuevo.** Las más importantes:
 
 - **D1** El agente es externo (cliente), no residente — pero la puerta a residente queda abierta.
@@ -54,6 +54,7 @@ justificación. No las reabras sin motivo nuevo.** Las más importantes:
 - **D31** Quien entra por red se autentica con **WireGuard**, en el programa del agente (`payload/`) y no en el kernel. Sin clave autorizada la red no se abre. El programa se compila una vez y el instalador escribe las claves en un hueco fijo: instalar no es recompilar. Puede vivir en el disco o ser el `blob.bin` mismo, para no pisar el disco de nadie.
 - **D32** El azar se le pide al firmware en la ventana de D25 y `describe {what:["randomness"]}` lo entrega **una sola vez**. Sin azar del firmware ni del procesador, la red de D31 no se abre.
 - **D33** Los drivers de red son los de **iPXE sin modificar** (GPL, en `drivers/`), en un paquete pegado atrás del programa; se carga sólo el de la placa que hay. El que falló en las pruebas no va, y si ninguno sirve el programa dice qué placa es.
+- **D34** El USB también es el de iPXE (controlador, hubs, discos y adaptadores de red). Lo que se guarda va en **un archivo del pendrive**, `KORNELIA.DAT`, en bloques numerados, y nunca se escribe afuera de él. No es un verbo: se le pide al programa residente en su memoria.
 - **D26** El serie va **crudo**: `-serial stdio`, nunca `mon:stdio`. El multiplexor se come el `0x01` como escape y por ahí viaja CBOR. Se sale de QEMU con `Ctrl-C`.
 
 ## Superficie del kernel
@@ -463,7 +464,9 @@ cubría todavía:
    La dirección que le dio DHCP la muestra en la pantalla (`panel.rs`), que es lo único de este
    proyecto escrito para una persona: por eso va en español.
 
-   Falta **USB**: guardar datos en el pendrive, y usar adaptadores de red USB.
+   **Y hay USB** (D34): guarda en el pendrive y sale a la red por un adaptador, que se puede
+   enchufar después. `cards.rs` elige con cuál se sale y `keeper.rs` guarda. Falta encerrar a
+   los drivers, que corren con privilegio: hasta entonces no se carga uno de cualquiera.
 2. **Correrlo en una máquina de verdad.** Todo lo que dice este archivo está comprobado en
    QEMU y nada en silicio. Lo que se sabía que iba a fallar está arreglado; falta lo que
    no se sabe.
@@ -495,6 +498,13 @@ cubría todavía:
 Bugs que aparecieron una vez, no se ven venir, y **no se parecen a su causa**.
 Están acá para no volver a pagarlos:
 
+- **Un pendrive que fallaba sólo con pedidos grandes, y era el driver.** iPXE pide la
+  confirmación de una escritura antes de terminar de mandar los datos. Él casi nunca escribe, así
+  que nadie lo había visto: con poco los datos ya habían salido, y desde 8 KiB el disco cortaba.
+  Un driver ajeno está probado para lo que lo usa su dueño.
+- **Una máquina que se cuelga puede ser QEMU.** Volver a enchufar USB en aarch64 con QEMU 10
+  dejaba todo mudo; el trabado era QEMU, en su propio cerrojo, y con el 11 pasa. Antes de buscar
+  en el kernel hay que mirar qué está haciendo el proceso de afuera.
 - **Cortar una conexión no deja el lugar libre en el acto.** El programa atendía con dos: una
   para el que está y otra para el que llega. Al cortar al anterior, smoltcp le avisa en la vuelta
   siguiente, y recién después ese lugar vuelve a escuchar; el que llegaba justo ahí encontraba la
@@ -753,6 +763,9 @@ SOCKET=/tmp/kornelia.sock ./scripts/run-x86_64.sh &   # el cable sale por un soc
 BLOB=/tmp/red.bin ./scripts/client.py --resident             # que direccion consiguio
 BLOB=/tmp/red.bin ./scripts/client.py --tunnel /tmp/yo.conf  # entrar con el WireGuard de Linux
 ./scripts/client.py --connect 10.77.0.1:51820 --console      # con el tunel levantado, hablarle
+./scripts/make-stick.py /tmp/p.img --room 16      # un pendrive (D34), y usarlo:
+STICK=/tmp/p.img BLOB=/tmp/red.bin ./scripts/client.py --store    # guardar; --stored en otro arranque
+STICK=/tmp/p.img NIC=usb-net BLOB=/tmp/red.bin ./scripts/client.py --plug   # sacarlo y ponerlo
 ./scripts/client.py --transport     # D5: el kernel contesta el protocolo por red
 ./scripts/client.py --hostile       # todo lo que alguna vez dejo muda la maquina
 ./scripts/client.py --qemu "-m 8G" --memory          # con otra maquina

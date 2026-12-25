@@ -81,7 +81,7 @@ footer{font-size:15px;color:var(--soft)}footer p{max-width:none}
     <canvas class="mark" id="mark" role="img" aria-label="Kornelia"></canvas>
     <h1>Convertí un pendrive en Kornelia</h1>
     <p>Lo enchufás, prendés la PC, y tu agente la maneja por la red. Al sacarlo, la PC vuelve a ser la de siempre.</p>
-    <p>Necesitás un pendrive, una PC con cable de red, y unos cinco minutos.</p>
+    <p>Necesitás un pendrive, una PC con cable de red (o un adaptador USB), y unos cinco minutos.</p>
   </div>
   <figure class="monitor">
     <div class="screen"><div><canvas id="screen" width="960" height="600" role="img" aria-label="Así se ve la pantalla de la PC cuando Kornelia arrancó: a la derecha, un cartel blanco con la dirección a la que hay que conectarse."></canvas></div></div>
@@ -93,20 +93,20 @@ footer{font-size:15px;color:var(--soft)}footer p{max-width:none}
 
   <section class="step">
     <div><h2>¿Va a andar en tu PC?</h2>
-      <p class="why">Kornelia se maneja por la red, así que lo que decide es la placa. Podés saltear esto y probar: si no la conoce, te lo dice en la pantalla.</p></div>
+      <p class="why">Kornelia se maneja por la red, así que lo que decide es la placa. Podés saltear esto y probar: si no la conoce, te lo dice en la pantalla, y podés enchufar un adaptador de red USB.</p></div>
     <div>
       <fieldset><legend>¿Qué procesador tiene?</legend>
         <div class="pick">
           <label><input type="radio" name="arch" value="x86_64" checked>Intel o AMD<small>Casi cualquier PC o notebook</small></label>
           <label><input type="radio" name="arch" value="aarch64">ARM con UEFI<small>Placas y servidores ARM</small></label>
         </div></fieldset>
-      <label for="cards">Tu placa de red</label>
+      <label for="cards">Tu placa de red, o tu adaptador USB</label>
       <textarea id="cards" class="key" spellcheck="false" autocomplete="off" placeholder="I219-V, o 8086:15bc"></textarea>
       <div class="say" id="cards-say" aria-live="polite"></div>
       <details><summary>Cómo saber cuál es</summary>
         <p>En la PC donde lo vas a usar, abrí una terminal, copiá esto y pegá arriba todo lo que salga.</p>
         <h3>Windows (PowerShell)</h3><pre>Get-PnpDevice -Class Net -PresentOnly | Select -Expand InstanceId</pre>
-        <h3>Linux</h3><pre>lspci -nn | grep -i ethernet</pre>
+        <h3>Linux</h3><pre>lspci -nn | grep -i ethernet; lsusb</pre>
         <p class="why">El Wi-Fi no sirve todavía: tiene que ser por cable.</p></details>
     </div>
   </section>
@@ -139,9 +139,22 @@ footer{font-size:15px;color:var(--soft)}footer p{max-width:none}
   </section>
 
   <section class="step">
+    <div><h2>¿Querés que guarde cosas?</h2>
+      <p class="why">Al apagar la PC se pierde todo, salvo lo que tu agente guarde en el pendrive. Es un archivo, <code>KORNELIA.DAT</code>, y es lo único del pendrive que Kornelia escribe por su cuenta.</p></div>
+    <div>
+      <fieldset><legend>Lugar para guardar</legend><div class="pick">
+        <label><input type="radio" name="room" value="64" checked>64 MB<small>Programas y notas</small></label>
+        <label><input type="radio" name="room" value="1024">1 GB<small>Tarda unos minutos en copiarse</small></label>
+        <label><input type="radio" name="room" value="0">No guardar<small>Cada arranque empieza de cero</small></label>
+      </div></fieldset>
+      <p class="why">Lo guardado va sin cifrar: quien tenga el pendrive lo puede leer. Y para poder guardar, el pendrive tiene que quedar enchufado.</p>
+    </div>
+  </section>
+
+  <section class="step">
     <div><h2>Prepará el pendrive</h2>
       <p class="why">Tiene que estar en formato <strong>FAT32</strong>. Los de más de 32 GB suelen venir en otro: Windows no los pasa a FAT32 con el clic derecho, así que es más fácil usar uno chico.</p>
-      <p class="why">No se borra nada: se agregan dos archivos.</p></div>
+      <p class="why">No se borra nada tuyo: sólo se agregan los archivos de Kornelia.</p></div>
     <div>
       <svg class="stick" viewBox="0 0 430 112" aria-hidden="true">
         <rect x="8" y="98" width="330" height="8" rx="4" fill="currentColor" opacity=".12"/>
@@ -168,7 +181,7 @@ footer{font-size:15px;color:var(--soft)}footer p{max-width:none}
 <section class="band then"><div class="in">
   <div><h2>Arrancá la PC</h2>
     <ol>
-      <li>Conectá el cable de red y el pendrive.</li>
+      <li>Conectá el pendrive y el cable de red. Si usás un adaptador USB, también.</li>
       <li>Prendela y apretá varias veces la tecla del menú de arranque:</li>
     </ol>
     <table><tbody id="brands"></tbody></table>
@@ -215,6 +228,7 @@ const data = JSON.parse($("data").textContent);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 const arch = () => document.querySelector("[name=arch]:checked").value;
 const isFixed = () => document.querySelector("[name=net]:checked").value === "fixed";
+const room = () => Number(document.querySelector("[name=room]:checked").value);
 let made = null, saved = true;
 
 /* ---- La pantalla: las mismas letras y el mismo cartel que `payload/src/panel.rs` ---- */
@@ -238,8 +252,9 @@ function drawScreen(address) {
    "  declared, no device", "  reaches memory", "blob: loaded from blob.bin", "  running, supervised", "-- CBOR --"]
     .forEach((line, i) => write(g, 14, 14 + i * 26, 1.5, line, "#fff"));
   const S = 2.25, W = 32 * 8 * S, x = 960 - W - 20;
-  g.fillStyle = "#fff"; g.fillRect(x, 20, W, 13 * 16 * S);
-  ["KORNELIA", "", "Lista. Conectate a:", "", address, "", "Nadie conectado todavia."]
+  g.fillStyle = "#fff"; g.fillRect(x, 20, W, 15 * 16 * S);
+  ["KORNELIA", "", "Lista. Conectate a:", "", address, "", "Nadie conectado todavia.",
+   ...(room() ? ["", `Lugar para guardar: ${room()} MB`] : [])]
     .forEach((line, i) => write(g, x + 16 * S, 20 + (i + 1) * 16 * S, S, line, "#000"));
 }
 
@@ -249,9 +264,16 @@ function checkCards() {
   say.replaceChildren();
   if (!text) return;
   let ids = readCards(text);
+  // De `lsusb` sale todo lo enchufado, el raton tambien: de lo que no se conoce no se opina.
+  const plugged = readAdapters(text), sure = plugged.filter(id => id in data.adapters);
+  if (sure.length) say.append(el("p", {}, el("b", { className: "ok" }, "Adaptador USB con driver: "), sure.map(id => `${data.adapters[id]} (${id})`).join(", ") + "."));
+  else if (plugged.length) say.append(el("p", {}, "No conozco ese adaptador USB por su número. Muchos andan igual, porque hablan el idioma común de USB: probalo."));
+  if (!ids.length && plugged.length) return;
   if (!ids.length) {
     const words = text.toLowerCase().replace(/[^a-z0-9]/g, "");
     if (words.length < 3) return;
+    const usb = Object.keys(data.adapters).filter(k => data.adapters[k].toLowerCase().replace(/[^a-z0-9]/g, "").includes(words));
+    if (usb.length) return say.append(el("p", {}, el("b", { className: "ok" }, "Adaptador USB con driver: "), usb.slice(0, 8).map(k => `${data.adapters[k]} (${k})`).join(", ") + "."));
     const hits = Object.keys(known).filter(k => known[k].toLowerCase().replace(/[^a-z0-9]/g, "").includes(words));
     if (!hits.length) return say.append(el("p", {}, "No encontré ninguna que se llame así. Probá con el número, que es más seguro."));
     say.append(el("p", {}, el("b", { className: "ok" }, hits.length > 1 ? `Hay ${hits.length} con ese nombre, y las maneja: ` : "Esa la maneja: "),
@@ -357,7 +379,7 @@ async function prepare() {
   if (!chosen) return null;
   const parts = data.arches[arch()], result = plan(chosen);
   const [kernel, program] = await Promise.all([unpack(parts.kernel), unpack(parts.program)]);
-  return { result, files: usbFiles(arch(), kernel, fill(program, result.settings)) };
+  return { result, files: usbFiles(arch(), kernel, fill(program, result.settings), room()) };
 }
 const slug = text => text.normalize("NFD").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase().slice(0, 15) || "llave";
 /* Si no la eligio nadie, la unica que se sabe de antemano es la fija. */
@@ -376,9 +398,11 @@ $("zip").onclick = async () => {
   try {
     const ready = await prepare();
     if (!ready) return;
-    save("kornelia-pendrive.zip", zip(ready.files), "application/zip");
+    $("done").replaceChildren(el("p", {}, "Armando…"));
+    save("kornelia-pendrive.zip", await zip(ready.files), "application/zip");
     progress(1);
     finish(ready, [el("p", {}, el("b", { className: "ok" }, "Bajó el ZIP. "), "Descomprimilo en la raíz del pendrive. Tiene que quedar la carpeta ", el("code", {}, "EFI"), " y al lado el archivo ", el("code", {}, "blob.bin"), "."),
+      ...(room() ? [el("p", {}, "Si el pendrive ya tenía un ", el("code", {}, "KORNELIA.DAT"), " y querés conservar lo guardado, no lo reemplaces.")] : []),
       el("p", {}, "Ese ZIP lleva la clave de la máquina. Cuando termines, borralo.")]);
   } catch (e) { failed(e); }
 };
@@ -407,22 +431,42 @@ async function copy(dir) {
     const ready = await prepare();
     if (!ready) return;
     $("done").replaceChildren(el("p", {}, "Copiando…"));
-    let n = 0;
-    for (const [path, bytes] of ready.files) {
+    const total = ready.files.reduce((n, [, bytes, size = bytes.length]) => n + size, 0);
+    let done = 0, kept = false;
+    for (const one of ready.files) {
+      const [path, bytes, size = bytes.length] = one;
       const parts = path.split("/"), name = parts.pop();
       let at = dir;
       for (const p of parts) at = await at.getDirectoryHandle(p, { create: true });
       const file = await at.getFileHandle(name, { create: true });
+      // Lo guardado no se pisa: rehacer el pendrive es para cambiar una llave, no para olvidar.
+      if (size !== bytes.length) {
+        const there = await file.getFile();
+        if (there.size && isStore(new Uint8Array(await there.slice(0, 16).arrayBuffer()))) { kept = true; continue; }
+      }
       const out = await file.createWritable();
-      await out.write(bytes);
+      let written = 0;
+      for (const piece of pieces(one)) {
+        await out.write(piece);
+        written += piece.length;
+        progress(.98 * (done + written / 2) / total);
+      }
       await out.close();
-      progress((++n - .5) / ready.files.length);
       // Se lee de vuelta: un pendrive gastado dice que si y guarda otra cosa.
-      const back = new Uint8Array(await (await file.getFile()).arrayBuffer());
-      if (back.length !== bytes.length || crc32(back) !== crc32(bytes)) throw new Error("Lo que quedó en el pendrive no es lo que se escribió. Probá con otro.");
-      progress(n / ready.files.length);
+      const back = await file.getFile();
+      let same = back.size === size, from = 0;
+      for (const piece of pieces(one)) {
+        if (!same) break;
+        same = crc32(new Uint8Array(await back.slice(from, from + piece.length).arrayBuffer())) === crc32(piece);
+        from += piece.length;
+        progress(.98 * (done + (size + from) / 2) / total);
+      }
+      if (!same) throw new Error("Lo que quedó en el pendrive no es lo que se escribió. Probá con otro.");
+      done += size;
     }
-    finish(ready, [el("p", {}, el("b", { className: "ok" }, "El pendrive está listo. "), "Expulsalo antes de sacarlo.")]);
+    progress(1);
+    finish(ready, [el("p", {}, el("b", { className: "ok" }, "El pendrive está listo. "), "Expulsalo antes de sacarlo."),
+      ...(kept ? [el("p", {}, "Ya tenía cosas guardadas y quedaron como estaban, con su tamaño. Para empezar de cero, borrá ", el("code", {}, "KORNELIA.DAT"), " y volvé a copiar.")] : [])]);
   } catch (e) { failed(e); }
 }
 
@@ -455,7 +499,7 @@ $("code").oninput = e => {
   say.replaceChildren();
   if (!text) return;
   if (!got) return say.append(el("p", {}, "Son números y letras de la a a la f, como 0x816810ecbae3."));
-  if (got.card) return say.append(el("p", {}, el("b", { className: "no" }, "No hay driver para tu placa de red. "), "Es la ", el("code", {}, got.card), ". Con ese número se sabe cuál falta. Mientras tanto podés probar con otra placa por cable."));
+  if (got.card) return say.append(el("p", {}, el("b", { className: "no" }, "No hay driver para tu placa de red. "), "Es la ", el("code", {}, got.card), ". Con ese número se sabe cuál falta. Mientras tanto podés probar con otra placa."));
   say.append(el("p", {}, got.reason || "Ese número no es un error: el programa arrancó. Esperá el cartel, y revisá que el cable de red esté conectado."));
 };
 
@@ -464,7 +508,9 @@ const prompt = () => `Tenés una máquina entera para vos, corriendo Kornelia: u
 Está en 10.77.0.1, puerto TCP ${$("port").value || 51820}, por un túnel WireGuard que ya está levantado. Habla CBOR: cada pedido es un arreglo [id, verbo, argumentos] y cada respuesta [id, bien, contenido].
 
 Empezá con [1, "describe", {}], que dice qué es la máquina y qué más se le puede preguntar. Hay once verbos: describe, mem.claim, mem.read, mem.write, core.claim, exec, irq.install, irq.install_raw, dma.allow, release y listen.
-
+${room() ? `
+Lo que quieras conservar al apagar va en el pendrive, en bloques numerados de 4096 bytes. Se le pide al programa que atiende la red, con mem.read y mem.write. En describe {"what": ["claims"]}, buscá el reclamo que en algún múltiplo de 4096 empieza con "KORNENET"; desde ahí, en little-endian: +160 estado (u32, 1 es listo), +168 cuántos bloques hay (u64), +184 dirección del buffer de 64 KiB (u64, está en el mismo reclamo). Para pedir: +208 qué (u32: 1 leer, 2 escribir, 3 asegurar que quedó en el disco), +212 cuántos bloques (u32, hasta 16), +216 desde cuál (u64), y al final +224 un número distinto del anterior (u64). Terminó cuando +232 (u64) es igual a ese número; +240 (i32) en cero es que salió bien.
+` : ""}
 Cuidado: la máquina puede tener el disco de alguien. No lo escribas sin permiso explícito.`;
 const refreshPrompt = () => { $("prompt").textContent = prompt(); };
 $("copy").onclick = async () => {
@@ -479,6 +525,7 @@ $("version").textContent = `Versión ${data.version}.`;
 $("cards").oninput = checkCards;
 document.querySelectorAll("[name=arch]").forEach(r => r.onchange = () => { touched(); checkCards(); refreshWhere(); });
 document.querySelectorAll("[name=net]").forEach(r => r.onchange = () => { $("fixed").hidden = !isFixed(); touched(); refreshWhere(); });
+document.querySelectorAll("[name=room]").forEach(r => r.onchange = () => { touched(); refreshWhere(); refreshPrompt(); });
 ["v4", "gw4", "v6", "port"].forEach(id => $(id).oninput = () => { show($(id), $(`${id}-err`), ""); touched(); refreshWhere(); refreshPrompt(); });
 addEventListener("beforeunload", e => { if (!saved) e.preventDefault(); });
 drawMark(); drawPeople(); refreshWhere(); refreshPrompt();

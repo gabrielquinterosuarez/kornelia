@@ -199,8 +199,15 @@ function withEndpoint(conf, endpoint) {
 function readCards(text) {
   const found = new Set();
   for (const m of text.matchAll(/VEN_([0-9a-f]{4})&(?:amp;)?DEV_([0-9a-f]{4})/gi)) found.add(m[1] + ":" + m[2]);
-  for (const m of text.matchAll(/\b([0-9a-f]{4}):([0-9a-f]{4})\b(?!:)/gi)) found.add(m[1] + ":" + m[2]);
+  for (const m of text.matchAll(/(?<!\bID )\b([0-9a-f]{4}):([0-9a-f]{4})\b(?!:)/gi)) found.add(m[1] + ":" + m[2]);
   return [...found].map(x => x.toLowerCase());
+}
+
+/** Y los adaptadores USB, como los escriben Windows y `lsusb`. */
+function readAdapters(text) {
+  const found = [...text.matchAll(/VID_([0-9a-f]{4})&(?:amp;)?PID_([0-9a-f]{4})/gi),
+    ...text.matchAll(/\bID ([0-9a-f]{4}):([0-9a-f]{4})\b/gi)];
+  return [...new Set(found.map(m => `${m[1]}:${m[2]}`.toLowerCase()))];
 }
 
 /** Que quiere decir el numero que el kernel deja en la pantalla cuando el programa no
@@ -215,7 +222,7 @@ function readCode(text) {
   return { reason: {
     bae1: "La PC no dice a qué velocidad corre su reloj, y sin eso no hay red.",
     bae2: "La PC no informa dónde están sus placas. Es raro: puede ser un firmware muy viejo.",
-    bae3: "No hay ninguna placa de red por cable.",
+    bae3: "No hay ninguna placa de red por cable, ni USB donde enchufar una.",
     bae4: "Hace falta un procesador con dos núcleos o más.",
     bae5: "No alcanzó la memoria.",
     bae6: "La PC no dejó que la placa de red use su memoria.",
@@ -225,32 +232,78 @@ function readCode(text) {
   }[hex] || null };
 }
 
+/* ---- Donde se guarda (D34) ------------------------------------------------------- */
+
+const STORE_NAME = "KORNELIA.DAT", STORE_BLOCK = 4096;
+
+/** El archivo donde se guarda lo que sobrevive a un reinicio. Solo se arma el principio, que
+ * es lo que mira `payload/src/store.rs`: lo demas son ceros, y tenerlos en memoria seria
+ * tener en memoria medio pendrive. */
+function storeFile(megabytes) {
+  const head = new Uint8Array(STORE_BLOCK), v = new DataView(head.buffer), blocks = megabytes * 256;
+  head.set(ascii("KORNELIA-STORAGE"));
+  v.setUint32(16, 1, true);
+  v.setUint32(20, STORE_BLOCK, true);
+  v.setBigUint64(24, BigInt(blocks), true);
+  head.set(random(16), 32);
+  return [STORE_NAME, head, STORE_BLOCK * (blocks + 1)];
+}
+const isStore = bytes => String.fromCharCode(...bytes.subarray(0, 16)) === "KORNELIA-STORAGE";
+
+/** Un archivo de a pedazos: lo que trae, y ceros hasta donde mide. */
+function* pieces([, bytes, size = bytes.length]) {
+  yield bytes;
+  const zeros = new Uint8Array(1 << 20);
+  for (let left = size - bytes.length; left > 0; left -= zeros.length)
+    yield left < zeros.length ? zeros.subarray(0, left) : zeros;
+}
+
 /* ---- ZIP ------------------------------------------------------------------------- */
 
 const CRC = Uint32Array.from({ length: 256 }, (_, n) => {
   for (let i = 0; i < 8; i++) n = n & 1 ? 0xEDB88320 ^ n >>> 1 : n >>> 1;
   return n;
 });
-function crc32(bytes) {
-  let c = ~0;
+/** `before` es la de lo que venia antes, para sacarla de a pedazos. */
+function crc32(bytes, before = 0) {
+  let c = ~before;
   for (const b of bytes) c = CRC[(c ^ b) & 255] ^ c >>> 8;
   return ~c >>> 0;
 }
 
-/** Sin comprimir: lo que va adentro ya casi no se achica, y asi son treinta lineas. */
-function zip(files, when = new Date()) {
+/** La suma y lo comprimido, sin tener nunca el archivo entero. */
+async function squeeze(file) {
+  let crc = 0;
+  const source = pieces(file);
+  const stream = new ReadableStream({
+    pull(to) {
+      const { done, value } = source.next();
+      if (done) return to.close();
+      crc = crc32(value, crc);
+      to.enqueue(value.slice());
+    },
+  });
+  const packed = await new Response(stream.pipeThrough(new CompressionStream("deflate-raw"))).arrayBuffer();
+  return { crc, packed: new Uint8Array(packed) };
+}
+
+/** Lo unico que va comprimido es lo que son todos ceros: lo demas casi no se achica. */
+async function zip(files, when = new Date()) {
   const time = when.getHours() << 11 | when.getMinutes() << 5 | when.getSeconds() >> 1;
   const day = when.getFullYear() - 1980 << 9 | when.getMonth() + 1 << 5 | when.getDate();
   const parts = [], index = [];
   let at = 0;
-  for (const [name, bytes] of files) {
+  for (const file of files) {
+    const [name, plain, size = plain.length] = file, small = size !== plain.length;
+    const { crc, packed: bytes } = small ? await squeeze(file) : { crc: crc32(plain), packed: plain };
     const common = new Uint8Array(26), v = new DataView(common.buffer);
     v.setUint16(0, 20, true);
+    v.setUint16(4, small ? 8 : 0, true);
     v.setUint16(6, time, true);
     v.setUint16(8, day, true);
-    v.setUint32(10, crc32(bytes), true);
+    v.setUint32(10, crc, true);
     v.setUint32(14, bytes.length, true);
-    v.setUint32(18, bytes.length, true);
+    v.setUint32(18, size, true);
     v.setUint16(22, name.length, true);
     const entry = new Uint8Array(46), e = new DataView(entry.buffer);
     e.setUint32(0, 0x02014B50, true);
@@ -270,11 +323,11 @@ function zip(files, when = new Date()) {
   return join([...parts, list, end]);
 }
 
-/** Donde va cada archivo en el pendrive. */
+/** Donde va cada archivo en el pendrive. `room` es cuantos MB lleva para guardar. */
 const BOOT_FILE = { x86_64: "BOOTX64.EFI", aarch64: "BOOTAA64.EFI" };
-const usbFiles = (arch, kernel, program) =>
-  [[`EFI/BOOT/${BOOT_FILE[arch]}`, kernel], ["blob.bin", program]];
+const usbFiles = (arch, kernel, program, room = 0) =>
+  [[`EFI/BOOT/${BOOT_FILE[arch]}`, kernel], ["blob.bin", program], ...(room ? [storeFile(room)] : [])];
 
 if (typeof module !== "undefined")
   module.exports = { publicOf, readKey, readV4, readV6, readFixed, cbor, fill, plan, clientFile, readEndpoint,
-    withEndpoint, readCards, readCode, zip, usbFiles, b64, fromB64 };
+    withEndpoint, readCards, readAdapters, readCode, zip, isStore, pieces, usbFiles, b64, fromB64 };

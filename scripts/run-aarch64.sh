@@ -141,6 +141,36 @@ if [ -n "${SOCKET:-}" ]; then
 else
     SERIAL=(-serial stdio)
 fi
+# STICK=<imagen> enchufa un pendrive, que se arma con `make-stick.py`. Con STICK_BOOT=1 la
+# maquina **arranca de el**, como una de verdad, y no hay otro lado de donde arrancar.
+# NIC=usb-net pone la red en un adaptador USB en vez de en una placa. USBHOST= es el
+# controlador (qemu-xhci, o usb-ehci que es de los de antes), y HUB=1 pone un hub en el medio.
+ESP_ARGS=(-drive "format=raw,if=none,id=esp,file=fat:rw:$WORK/esp-aarch64"
+          -device virtio-blk-pci,drive=esp,bus=pcie.0)
+NIC_ARGS=(-device "${NIC:-e1000},netdev=net,bus=pcie.0")
+USB_ARGS=()
+if [ -n "${STICK:-}" ] || [ "${NIC:-}" = "usb-net" ]; then
+    USB_ARGS=(-device "${USBHOST:-qemu-xhci},id=usb,bus=pcie.0")
+fi
+if [ "${NIC:-}" = "usb-net" ]; then
+    NIC_ARGS=(-device "usb-net,id=theadapter,netdev=net,bus=usb.0")
+fi
+if [ -n "${STICK:-}" ]; then
+    where="bus=usb.0"
+    if [ "${HUB:-0}" = "1" ]; then
+        USB_ARGS+=(-device "usb-hub,bus=usb.0,port=1")
+        where="bus=usb.0,port=1.2"
+    fi
+    if [ "${STICK_BOOT:-0}" = "1" ]; then
+        where="$where,bootindex=0"
+        ESP_ARGS=()
+    fi
+    # Con `-blockdev`: lo que se da con `-drive` se va con el pendrive cuando se lo saca, y
+    # no se lo puede volver a enchufar.
+    USB_ARGS+=(-blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$STICK"
+               -device "usb-storage,id=thestick,drive=stick,$where")
+fi
+
 exec qemu-system-aarch64 \
     `# D8: el IOMMU va encendido por defecto. Y el aparato 'edu' es un motor de` \
     `# DMA que se maneja con cuatro escrituras: es lo que permite comprobar que` \
@@ -171,7 +201,7 @@ exec qemu-system-aarch64 \
     `#` \
     `# Todo lo que sigue dice en que bus va: con dos raices, QEMU elige la otra.` \
     -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15556}-10.0.2.15:5555}" \
-    -device "${NIC:-e1000},netdev=net,bus=pcie.0" \
+    "${USB_ARGS[@]}" "${NIC_ARGS[@]}" \
     `# Una pantalla. La maquina 'virt' no trae ninguna por omision —a diferencia` \
     `# de q35, que trae VGA— asi que sin esto el firmware no informa framebuffer` \
     `# y el kernel se queda sin su segundo cable (D5).` \
@@ -183,6 +213,5 @@ exec qemu-system-aarch64 \
     "${RNG_ARGS[@]}" \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$AAVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file=$WORK/AAVMF_VARS-aarch64.fd \
-    -drive format=raw,if=none,id=esp,file=fat:rw:$WORK/esp-aarch64 \
-    -device virtio-blk-pci,drive=esp,bus=pcie.0 \
+    "${ESP_ARGS[@]}" \
     "${SERIAL[@]}" "${QMP_ARGS[@]}" "${DISPLAY_ARGS[@]}" -no-reboot "$@"

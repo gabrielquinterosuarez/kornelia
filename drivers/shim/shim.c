@@ -43,6 +43,9 @@ typedef unsigned long uintptr_t;
 static struct card *card;
 static struct pci_device pci;
 static struct net_device *netdev;
+#ifdef KORNELIA_USB
+static void look_around ( void );
+#endif
 
 /* ---- Memoria ------------------------------------------------------------
  *
@@ -257,29 +260,36 @@ unsigned long currticks ( void ) {
 static LIST_HEAD ( timers );
 
 void start_timer_fixed ( struct retry_timer *timer, unsigned long timeout ) {
-	if ( ! timer->running )
+	if ( ! timer->running ) {
+		ref_get ( timer->refcnt );
 		list_add ( &timer->list, &timers );
+	}
 	timer->start = currticks();
 	timer->timeout = timeout;
 	timer->running = 1;
 }
 void stop_timer ( struct retry_timer *timer ) {
-	if ( timer->running )
+	if ( timer->running ) {
 		list_del ( &timer->list );
-	timer->running = 0;
+		timer->running = 0;
+		ref_put ( timer->refcnt );
+	}
 }
 
 /* Y las tareas que quieren correr en cada vuelta. */
 static LIST_HEAD ( processes );
 
 void process_add ( struct process *process ) {
-	if ( ! process_running ( process ) )
+	if ( ! process_running ( process ) ) {
+		ref_get ( process->refcnt );
 		list_add_tail ( &process->list, &processes );
+	}
 }
 void process_del ( struct process *process ) {
 	if ( process_running ( process ) ) {
 		list_del ( &process->list );
 		INIT_LIST_HEAD ( &process->list );
+		ref_put ( process->refcnt );
 	}
 }
 
@@ -288,18 +298,25 @@ static void run_timers ( void ) {
 	struct process *process =
 		list_first_entry ( &processes, struct process, list );
 
-	/* Una por vuelta, y la que quiere seguir vuelve al final. */
+	/* Una por vuelta, y la que quiere seguir vuelve al final. Mientras corre se la retiene:
+	 * puede ser ella misma la que termine con lo suyo. */
 	if ( process ) {
+		struct refcnt *refcnt = process->refcnt;
+		ref_get ( refcnt );
 		process_del ( process );
 		if ( process->desc->reschedule )
 			process_add ( process );
 		process->desc->step ( ( ( void * ) process ) -
 				      process->desc->offset );
+		ref_put ( refcnt );
 	}
 	list_for_each_entry_safe ( timer, next, &timers, list ) {
 		if ( ( currticks() - timer->start ) >= timer->timeout ) {
+			struct refcnt *refcnt = timer->refcnt;
+			ref_get ( refcnt );
 			stop_timer ( timer );
 			timer->expired ( timer, 0 );
+			ref_put ( refcnt );
 			/* El aviso pudo cambiar la lista. */
 			return;
 		}
@@ -445,6 +462,10 @@ struct net_device_operations null_netdev_operations = {
 uint8_t eth_broadcast[MAX_LL_ADDR_LEN] =
 	{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
+#ifdef KORNELIA_USB
+static void forget_netdev ( struct refcnt *refcnt );
+#endif
+
 struct net_device * alloc_etherdev ( size_t priv_size ) {
 	size_t head = ( ( sizeof ( struct net_device ) + 63 ) & ~63UL );
 	struct net_device *it = zalloc ( head + priv_size );
@@ -458,9 +479,17 @@ struct net_device * alloc_etherdev ( size_t priv_size ) {
 		it->mtu = ETH_MAX_MTU;
 		it->link_rc = -EINPROGRESS;
 		it->priv = ( ( void * ) it + head );
+#ifdef KORNELIA_USB
+		ref_init ( &it->refcnt, forget_netdev );
+#endif
 	}
 	return it;
 }
+#ifndef KORNELIA_USB
+/* Nada se devuelve de a uno: al volver a empezar se arma todo de cero. */
+void ref_decrement ( struct refcnt *refcnt __unused ) {}
+void ref_increment ( struct refcnt *refcnt __unused ) {}
+
 int register_netdev ( struct net_device *it ) {
 	memcpy ( it->ll_addr, it->hw_addr, ETH_ALEN );
 	netdev = it;
@@ -469,9 +498,8 @@ int register_netdev ( struct net_device *it ) {
 void unregister_netdev ( struct net_device *it __unused ) {
 	netdev = NULL;
 }
-/* Nada se devuelve de a uno: al volver a empezar se arma todo de cero. */
-void ref_decrement ( struct refcnt *refcnt __unused ) {}
-void ref_increment ( struct refcnt *refcnt __unused ) {}
+#endif
+
 
 void netdev_link_err ( struct net_device *it, int rc ) { it->link_rc = rc; }
 void netdev_link_down ( struct net_device *it ) { it->link_rc = -ENOTCONN; }
@@ -567,10 +595,9 @@ int snprintf ( char *buf, size_t size, const char *fmt __unused, ... ) {
 
 /* ---- Lo que ve el programa ------------------------------------------------ */
 
-int kornelia_start ( struct card *it ) {
-	struct pci_driver *driver;
-	unsigned int i, reg;
-	int rc = -ENODEV;
+/* Lee que aparato es, y deja armado lo que un driver espera encontrar. */
+static void meet ( struct card *it ) {
+	unsigned int reg;
 
 	card = it;
 	arena_open ( &shared, it->shared, it->shared_bytes );
@@ -595,6 +622,16 @@ int kornelia_start ( struct card *it ) {
 				reg += 4;
 		}
 	}
+}
+
+#ifndef KORNELIA_USB
+
+int kornelia_start ( struct card *it ) {
+	struct pci_driver *driver;
+	unsigned int i;
+	int rc = -ENODEV;
+
+	meet ( it );
 	for_each_table_entry ( driver, PCI_DRIVERS ) {
 		for ( i = 0 ; i < driver->id_count ; i++ ) {
 			struct pci_device_id *id = &driver->ids[i];
@@ -616,12 +653,20 @@ int kornelia_start ( struct card *it ) {
 	return rc;
 }
 
+#endif
+
 /* Cuanto mide lo que llego, o cero. */
 size_t kornelia_receive ( void *out, size_t room ) {
 	struct io_buffer *iobuf;
 	size_t len;
 
 	run_timers();
+#ifdef KORNELIA_USB
+	/* Lo enchufado cambia solo: el adaptador puede no estar, o haberse ido recien. */
+	look_around();
+	if ( ! netdev )
+		return 0;
+#endif
 	if ( list_empty ( &netdev->rx_queue ) )
 		netdev->op->poll ( netdev );
 	iobuf = list_first_entry ( &netdev->rx_queue, struct io_buffer, list );
@@ -647,6 +692,10 @@ int kornelia_send ( const void *packet, size_t len ) {
 
 	if ( ! iobuf )
 		return -ENOMEM;
+	if ( ! netdev ) {
+		free_iob ( iobuf );
+		return -ENODEV;
+	}
 	memcpy ( iob_put ( iobuf, len ), packet, len );
 	dma_map ( netdev->dma, &iobuf->map, iobuf->data, len, DMA_TX );
 	/* Si no hay lugar se insiste un momento, dejando que la placa termine con los que
@@ -671,10 +720,12 @@ int kornelia_send ( const void *packet, size_t len ) {
 }
 
 int kornelia_has_link ( void ) {
-	return ( netdev->link_rc == 0 );
+	return ( netdev && ( netdev->link_rc == 0 ) );
 }
 
+#ifndef KORNELIA_USB
 void kornelia_stop ( void ) {
 	netdev->op->close ( netdev );
 	pci.driver->remove ( &pci );
 }
+#endif

@@ -41,10 +41,15 @@ pub struct Screen {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Shown {
+    /// Si hay por donde salir a la red. Si no, quiza haya una placa que no se sabe manejar.
+    pub card: bool,
+    pub unknown: u32,
     pub link: bool,
     pub addresses: Addresses,
     pub port: u16,
     pub connected: u32,
+    /// Cuanto hay en el pendrive para guardar, en bytes.
+    pub room: Option<u64>,
 }
 
 pub struct Panel {
@@ -91,7 +96,7 @@ impl Panel {
         // Que se lea igual en una pantalla chica que en una enorme.
         let scale = (self.screen.width as usize / 640).clamp(1, 6);
         let width = COLUMNS * font::WIDTH * scale;
-        let height = 13 * font::HEIGHT * scale;
+        let height = 15 * font::HEIGHT * scale;
         let left = (self.screen.width as usize).saturating_sub(width + 16 * scale);
         let top = 16 * scale;
         if clear {
@@ -115,7 +120,15 @@ impl Panel {
         say(format_args!(" "));
         let a = &what.addresses;
         let (v4, v6) = (a.v4 != [0; 4], a.v6 != [0; 16]);
-        if !what.link {
+        if !what.card {
+            match what.unknown {
+                0 => say(format_args!("No encuentro la red.")),
+                // Como lo escriben todos: fabricante y modelo.
+                n => say(format_args!("No se usar la placa {:04x}:{:04x}", n & 0xFFFF, n >> 16)),
+            }
+            say(format_args!("Enchufa un adaptador de red"));
+            say(format_args!("USB y espera un momento."));
+        } else if !what.link {
             say(format_args!("Falta el cable de red."));
             say(format_args!("Enchufalo y espera un momento."));
         } else if !v4 && !v6 {
@@ -137,6 +150,10 @@ impl Panel {
                 1 => say(format_args!("Hay alguien conectado.   ")),
                 n => say(format_args!("Hay {n} conectados.")),
             }
+        }
+        if let Some(bytes) = what.room {
+            say(format_args!(" "));
+            say(format_args!("Lugar para guardar: {} MB", bytes >> 20));
         }
     }
 

@@ -16,4 +16,5 @@ pub mod random;
 pub mod relay;
 pub mod selftest;
 pub mod settings;
+pub mod store;
 pub mod tunnel;

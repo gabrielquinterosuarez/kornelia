@@ -18,12 +18,14 @@ pub enum State {
     Running = 2,
     /// Paro porque se lo pidieron.
     Stopped = 3,
-    /// El driver no pudo con la placa. Con que numero, `card_error`.
+    /// Ningun driver pudo con lo que hay. Con que numero, `card_error`.
     CardBroken = 4,
     /// No hay de donde sacar numeros impredecibles, asi que no se abre (D32).
     NoRandomness = 6,
     /// Entro en panico demasiadas veces seguidas y se rindio.
     GaveUp = 5,
+    /// Anda, y no hay por donde salir a la red. Espera un adaptador USB.
+    NoCard = 7,
 }
 
 #[repr(C)]
@@ -56,17 +58,19 @@ pub struct Status {
     pub conversations: u64,
     /// Sube en cada vuelta: si no se mueve, esta trabado.
     pub turns: u64,
-    // Lo que sigue se lo deja `launch.rs` antes de arrancar.
-    /// Que placa es —dispositivo arriba y fabricante abajo— y con que driver.
+    /// Que placa se usa —dispositivo arriba y fabricante abajo— y con que driver. Si es un
+    /// adaptador USB, es el controlador del que cuelga.
     pub model: u32,
     /// Con que numero dijo el driver que no pudo.
     pub card_error: i32,
     pub driver: [u8; 16],
-    /// Donde esta el binario del driver, y donde se lo pone a andar.
-    pub driver_at: u64,
-    pub driver_bytes: u64,
-    pub driver_live: u64,
-    pub card: crate::driver::Card,
+    /// Donde pedirle que guarde o que traiga algo.
+    pub desk: crate::keeper::Desk,
+    // Lo que sigue se lo deja `launch.rs` antes de arrancar.
+    pub slots: [crate::cards::Slot; crate::cards::SLOTS],
+    /// Una placa que hay y que ningun driver maneja. Cero es que no hay.
+    pub unknown: u32,
+    pub reserved: u32,
     pub hz: u64,
     /// Si `seed` salio de algo impredecible. Cero es que falta, y lo tiene que poner el
     /// procesador.
@@ -81,3 +85,6 @@ pub struct Status {
     /// Donde mostrarle a una persona a que direccion conectarse.
     pub screen: crate::panel::Screen,
 }
+
+// Le toca una pagina (`launch.rs`).
+const _: () = assert!(size_of::<Status>() <= 4096);

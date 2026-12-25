@@ -17,6 +17,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "drivers"))
+from build import USB  # noqa: E402
+
 # Las que se vieron andar, y solo contra las que emula QEMU: ver `drivers/README.md`.
 TESTED = {"8086:100e", "8086:10d3", "8086:1229", "10ec:8139", "1af4:1000", "15ad:07b0"}
 
@@ -45,6 +48,19 @@ def cards(pack):
     return {k: known.get(k, "") for k in (f"{i & 0xFFFF:04x}:{i >> 16:04x}" for i in ids)}
 
 
+def adapters():
+    """Los adaptadores USB que se conocen por su nombre. Los que hablan el idioma comun de USB
+    andan sin figurar aca: el driver los reconoce por lo que dicen hacer."""
+    out = {}
+    for source in USB:
+        for vendor, device, name in re.findall(
+                r'USB_ROM\s*\(\s*0x(\w+),\s*0x(\w+),\s*"[^"]*",\s*"([^"]*)"',
+                (ROOT / "drivers/ipxe/src" / source).read_text(errors="replace")):
+            if vendor != "ffff":
+                out[f"{vendor}:{device}".lower()] = name
+    return out
+
+
 def glyphs():
     text = (ROOT / "kernel-core/src/font.rs").read_text()
     rows = re.findall(r"^    \[([^\]]*)\],", text[text.index("pub static GLYPHS"):], re.M)
@@ -62,7 +78,7 @@ def main():
         }
     version = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, text=True,
                              capture_output=True).stdout.strip()
-    data = {"arches": arches, "glyphs": glyphs(), "tested": sorted(TESTED), "version": version}
+    data = {"arches": arches, "adapters": adapters(), "glyphs": glyphs(), "tested": sorted(TESTED), "version": version}
     page = (HERE / "index.html").read_text()
     for mark, text in (("/*CORE*/", (HERE / "core.js").read_text()),
                        ("/*DATA*/", json.dumps(data, separators=(",", ":")))):

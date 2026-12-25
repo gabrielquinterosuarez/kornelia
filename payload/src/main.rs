@@ -1,7 +1,8 @@
 //! El programa que va a hacer que la maquina atienda por red sola (D31).
 //!
 //! Consigue una direccion, escucha un puerto y deja entrar por un tunel a quien tenga
-//! clave. Adentro todavia no hay con quien hablar: falta llevar ahi el protocolo.
+//! clave. Adentro se habla el protocolo del kernel. Y guarda en el pendrive lo que le pidan
+//! guardar (D34).
 //!
 //! Sirve en los dos lugares donde puede estar, y es el mismo archivo: en el disco,
 //! traido por el blob (D19), o como `blob.bin`, al lado del kernel.
@@ -9,9 +10,11 @@
 #![no_std]
 #![no_main]
 
+mod cards;
 mod driver;
 mod entropy;
 mod heap;
+mod keeper;
 mod launch;
 mod mailbox;
 mod panel;

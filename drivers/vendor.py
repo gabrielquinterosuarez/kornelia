@@ -4,7 +4,7 @@
     git clone https://github.com/ipxe/ipxe.git /tmp/ipxe
     ./drivers/vendor.py /tmp/ipxe
 
-Copia los drivers de red PCI, lo que comparten, y **las cabeceras que de verdad incluyen**:
+Copia los drivers de red PCI, el USB, lo que comparten, y **las cabeceras que de verdad incluyen**:
 eso lo dice el compilador, no una lista. Los archivos quedan identicos a los de iPXE.
 """
 import re
@@ -30,7 +30,7 @@ NOT = re.compile(r"/ath/|/rtl818x/|skeleton|prism2|/linux/|/efi/")
 
 def main():
     src = Path(sys.argv[1]).resolve() / "src"
-    wanted = {Path(x) for x in SHARED if (src / x).exists()}
+    wanted = {Path(x) for x in SHARED if (src / x).exists()} | {Path(x) for x in build.USB}
     for c in (src / "drivers/net").rglob("*.c"):
         text = c.read_text(errors="replace")
         if build.is_driver(text) and not NOT.search(str(c)):
@@ -50,7 +50,8 @@ def main():
     needed = set()
     for arch in build.ARCHES:
         done = subprocess.run(["clang", *build.flags(arch), "-DOBJECT=x", "-MM", "-MG",
-                               *map(str, sorted(wanted)), str(build.SHIM / "shim.c")],
+                               *map(str, sorted(wanted)), str(build.SHIM / "shim.c"),
+                               str(build.SHIM / "usbhost.c")],
                               cwd=src, capture_output=True, text=True)
         for word in done.stdout.replace("\\\n", " ").split():
             p = src / word

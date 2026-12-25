@@ -1,4 +1,4 @@
-//! Cargar un driver y hablarle a la placa por el (D33).
+//! Cargar un driver y hablarle a la placa por el (D33), o a lo que haya en el USB (D34).
 //!
 //! Un driver es un binario suelto con una cabecera que dice como arrancarlo y por donde
 //! llamarlo (`drivers/shim/driver.ld`). Se lo copia a su lugar, se le corrigen las
@@ -18,13 +18,15 @@ use verbs::gate;
 const FRAME: usize = 1514;
 /// Que placas se buscan: ethernet. Cual es cual lo dice el modelo.
 pub const CLASS: u32 = 0x02_00_00;
+/// Y los controladores de USB: los de hoy, y los de antes.
+pub const USB: [u32; 2] = [0x0C_03_30, 0x0C_03_20];
 /// Cuanta memoria se le da para compartir con la placa, y cuanta para el.
 pub const SHARED: u64 = 4 << 20;
 pub const PRIVATE: u64 = 1 << 20;
 
 /// Todo lo que el driver recibe. El mismo orden que `struct card` en `shim.h`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Card {
     pub config: u64,
     pub shared: u64,
@@ -51,23 +53,52 @@ struct Header {
     send: u32,
     has_link: u32,
     stop: u32,
+    disk: u32,
+    disk_do: u32,
 }
 
-const MAGIC: [u8; 8] = *b"KORNDRV1";
+const MAGIC: [u8; 8] = *b"KORNDRV2";
+
+/// Un pedido a un disco. El mismo orden que `struct disk_job` en `shim.h`, que dice que es
+/// cada cosa.
+#[repr(C)]
+pub struct Job {
+    pub disk: u32,
+    pub what: u32,
+    pub block: u64,
+    pub count: u32,
+    pub bytes: u32,
+    pub at: u64,
+    pub rc: i32,
+    pub done: u32,
+    pub blocks: u64,
+    pub block_bytes: u32,
+    pub reserved: u32,
+}
+pub const DISK_SIZE: u32 = 0;
+pub const DISK_READ: u32 = 1;
+pub const DISK_WRITE: u32 = 2;
+pub const DISK_FLUSH: u32 = 3;
+/// Cuantos discos puede haber en cada controlador.
+pub const DISKS: u32 = 8;
 
 type Start = unsafe extern "C" fn(*mut Card) -> i32;
 type Receive = unsafe extern "C" fn(*mut u8, usize) -> usize;
 type Send = unsafe extern "C" fn(*const u8, usize) -> i32;
 type HasLink = unsafe extern "C" fn() -> i32;
 type Stop = unsafe extern "C" fn();
+type Disk = unsafe extern "C" fn(u32) -> u32;
+type DiskDo = unsafe extern "C" fn(*mut Job) -> i32;
 
+/// Un driver andando: una placa, o un controlador de USB con lo que tenga enchufado.
 pub struct Nic {
     card: *mut Card,
     receive: Receive,
     send: Send,
     has_link: HasLink,
     stop: Stop,
-    pub mac: [u8; 6],
+    /// Solo en el de USB.
+    disk: Option<(Disk, DiskDo)>,
     pub received: u64,
     pub sent: u64,
     /// Los que se tiraron por no ser de fiar. Los que tiro el driver los cuenta el.
@@ -122,13 +153,56 @@ impl Nic {
                 send: core::mem::transmute::<*const (), Send>(at(header.send)),
                 has_link: core::mem::transmute::<*const (), HasLink>(at(header.has_link)),
                 stop: core::mem::transmute::<*const (), Stop>(at(header.stop)),
-                mac: (*card).mac,
+                disk: (header.disk != 0).then(|| {
+                    (
+                        core::mem::transmute::<*const (), Disk>(at(header.disk)),
+                        core::mem::transmute::<*const (), DiskDo>(at(header.disk_do)),
+                    )
+                }),
                 received: 0,
                 sent: 0,
                 refused: 0,
             }),
             why => Err(why),
         }
+    }
+
+    /// Con que direccion. En USB aparece y desaparece con el adaptador; ceros es que no hay.
+    pub fn mac(&self) -> [u8; 6] {
+        // SAFETY: la escribe el driver, que corre en este mismo nucleo.
+        unsafe { (&raw const (*self.card).mac).read_volatile() }
+    }
+
+    /// Que paquetes lleva. Es lo mismo en todas.
+    pub fn shape() -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = FRAME;
+        caps
+    }
+
+    /// Una vuelta para el que no se esta usando: que atienda lo suyo, y lo que le llegue de
+    /// la red se tira. Sin esto un USB no se entera de lo que le enchufan.
+    pub fn idle(&mut self) {
+        let mut scratch = [0; FRAME];
+        // SAFETY: como en `receive`.
+        unsafe { (self.receive)(scratch.as_mut_ptr(), scratch.len()) };
+    }
+
+    /// El numero del disco que esta en ese lugar. Cero es que no hay.
+    pub fn disk(&self, which: u32) -> u32 {
+        // SAFETY: el driver esta arrancado, y lo llama un solo nucleo.
+        self.disk.map_or(0, |(disk, _)| unsafe { disk(which) })
+    }
+
+    /// Le pide algo a un disco. Si vuelve verdadero, se contesta solo en `job`.
+    ///
+    /// # Safety
+    ///
+    /// `job` y lo que nombra no se mueven ni se usan hasta que conteste. Contesta siempre: al
+    /// disco que tarda demasiado lo abandona el driver.
+    pub unsafe fn ask_disk(&mut self, job: *mut Job) -> bool {
+        self.disk.is_some_and(|(_, ask)| ask(job) == 0)
     }
 
     pub fn has_link(&self) -> bool {
@@ -203,9 +277,6 @@ impl Device for Nic {
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = FRAME;
-        caps
+        Self::shape()
     }
 }

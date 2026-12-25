@@ -18,6 +18,7 @@ bien" cuando quiza los dos esten mal de la misma manera.
 
 import argparse
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -4863,6 +4864,13 @@ STATUS_FIELDS = [
     ("conversations", "Q"), ("turns", "Q"), ("model", "I"), ("card_error", "i"),
     ("driver", "16s"),
 ]
+# Y lo que le sigue, el mostrador donde se le pide que guarde (`payload/src/keeper.rs`).
+DESK_FIELDS = [
+    ("state", "I"), ("why", "I"), ("blocks", "Q"), ("block_bytes", "I"), ("buffer_bytes", "I"),
+    ("buffer", "Q"), ("id", "16s"), ("what", "I"), ("count", "I"), ("block", "Q"),
+    ("ticket", "Q"), ("answered", "Q"), ("result", "i"), ("disk_error", "i"),
+]
+DESK_FORMAT = "<" + "".join(kind for _, kind in DESK_FIELDS)
 STATUS_FORMAT = "<" + "".join(kind for _, kind in STATUS_FIELDS)
 RESIDENT_RUNNING, RESIDENT_STOPPED, RESIDENT_NO_RANDOMNESS = 2, 3, 6
 
@@ -4915,6 +4923,255 @@ class Resident:
     def tell(self, what):
         self.ask(903, "mem.write", {"handle": self.handle, "off": self.off + 12,
                                     "bytes": struct.pack("<I", what), "width": 4})
+
+
+class Storage:
+    """Lo que se guarda en el pendrive y sobrevive a un reinicio (D34).
+
+    Son bloques numerados: que va en cada uno lo decide quien los usa. No es un verbo del
+    kernel, que no sabe de discos: es el programa residente, y se le pide escribiendole en
+    su memoria.
+    """
+    NO_DISK, READY, NOT_USABLE = 0, 1, 2
+    READ, WRITE, FLUSH = 1, 2, 3
+    WHY = {0: "nada", 1: "no se pudo leer", 2: "no tiene KORNELIA.DAT",
+           3: "su KORNELIA.DAT no es de Kornelia, o esta cortado",
+           4: "KORNELIA.DAT quedo en demasiados pedazos: copialo a un pendrive vacio",
+           5: "su FAT esta danado"}
+
+    def __init__(self, resident):
+        self.r = resident
+        self.off = resident.off + struct.calcsize(STATUS_FORMAT)
+        ok, d = resident.ask(905, "describe", {"what": ["claims"]})
+        start = next(c["start"] for c in d["claims"] if c["handle"] == resident.handle)
+        self.buffer = self.desk()["buffer"] - start
+
+    def desk(self):
+        ok, r = self.r.ask(906, "mem.read", {"handle": self.r.handle, "off": self.off,
+                                             "len": struct.calcsize(DESK_FORMAT)})
+        assert ok, r
+        return dict(zip((n for n, _ in DESK_FIELDS), struct.unpack(DESK_FORMAT, r["bytes"])))
+
+    def wait(self, state, seconds):
+        deadline = time.time() + seconds
+        while (now := self.desk())["state"] != state and time.time() < deadline:
+            time.sleep(0.1)
+        return now["state"] == state, now
+
+    def write_at(self, field, data):
+        names = [n for n, _ in DESK_FIELDS]
+        at = struct.calcsize("<" + "".join(k for _, k in DESK_FIELDS[:names.index(field)]))
+        ok, r = self.r.ask(907, "mem.write",
+                           {"handle": self.r.handle, "off": self.off + at, "bytes": data})
+        assert ok, r
+
+    def do(self, what, block=0, count=0, seconds=90):
+        """Deja el pedido y espera la respuesta."""
+        self.write_at("what", struct.pack("<IIQ", what, count, block))
+        ticket = self.desk()["ticket"] + 1
+        self.write_at("ticket", struct.pack("<Q", ticket))
+        deadline = time.time() + seconds
+        while (now := self.desk())["answered"] != ticket:
+            if time.time() > deadline:
+                raise TimeoutError("el que guarda no contesto")
+            time.sleep(0.005)
+        return now["result"]
+
+    def pieces(self, block, blocks):
+        most = self.desk()["buffer_bytes"] // 4096
+        while blocks:
+            yield block, min(blocks, most)
+            block, blocks = block + most, max(0, blocks - most)
+
+    def put(self, block, data):
+        """Guarda desde ese bloque. Lo que falte para completar el ultimo va en cero."""
+        data += bytes(-len(data) % 4096)
+        for first, count in self.pieces(block, len(data) // 4096):
+            for off in range(0, count * 4096, 16384):
+                part = data[:16384]
+                data = data[16384:]
+                ok, r = self.r.ask(908, "mem.write", {"handle": self.r.handle,
+                                                      "off": self.buffer + off, "bytes": part})
+                assert ok, r
+                if not data:
+                    break
+            if rc := self.do(self.WRITE, first, count):
+                raise OSError(f"no se pudo guardar en el bloque {first}: {rc},"
+                              f" disco {self.desk()['disk_error'] & 0xFFFFFFFF:#x}")
+        # Uno es que el disco no confirma: hay pendrives que no entienden la pregunta.
+        return self.do(self.FLUSH) == 0
+
+    def get(self, block, blocks):
+        out = b""
+        for first, count in self.pieces(block, blocks):
+            if rc := self.do(self.READ, first, count):
+                raise OSError(f"no se pudo traer el bloque {first}: {rc}")
+            for off in range(0, count * 4096, 16384):
+                ok, r = self.r.ask(909, "mem.read", {
+                    "handle": self.r.handle, "off": self.buffer + off,
+                    "len": min(16384, count * 4096 - off)})
+                assert ok, r
+                out += r["bytes"]
+        return out
+
+
+def open_storage(proc, timeout, seconds=30):
+    def ask_verb(n, verb, args):
+        (_, ok, load), _ = ask(proc, [n, verb, args], timeout)
+        return ok, load
+
+    r = Resident(ask_verb)
+    if not r.find():
+        print("  FALLA: no hay ningun programa atendiendo: mirar que dejo el blob")
+        return None, None
+    r.wait(lambda s: s["turns"] > 0, 15)
+    s = Storage(r)
+    ok, now = s.wait(Storage.READY, seconds)
+    if not ok:
+        why = "no hay ningun disco USB" if now["state"] == Storage.NO_DISK \
+            else f"hay un disco USB, y {Storage.WHY.get(now['why'], now['why'])}"
+        print(f"  FALLA: no hay donde guardar: {why}")
+        return r, None
+    return r, s
+
+
+def kept_pattern(blocks, ident):
+    """Lo que la prueba guarda, y donde: el principio, el medio y el final."""
+    def data(block):
+        return hashlib.sha256(ident + struct.pack("<Q", block)).digest() * 128
+    return {at: b"".join(data(at + i) for i in range(n))
+            for at, n in ((0, 1), (blocks // 2 - 9, 40), (blocks - 3, 3))}
+
+
+def test_storage(proc, timeout, again):
+    """Guardar, y que siga estando (D34). `again` es otro arranque: solo se mira."""
+    r, s = open_storage(proc, timeout)
+    if not s:
+        return 1
+    failures = []
+
+    def check(good, why):
+        if not good:
+            failures.append(why)
+            print(f"  FALLA: {why}")
+    d = s.desk()
+    print(f"  hay donde guardar: {d['blocks']} bloques de {d['block_bytes']} bytes,"
+          f" en el archivo {d['id'].hex()}")
+    want = kept_pattern(d["blocks"], d["id"])
+    if not again:
+        check(all(s.get(at, 1) != data[:4096] for at, data in want.items()),
+              "ya estaba guardado: la prueba no probaria nada")
+        began = time.time()
+        sure = [s.put(at, data) for at, data in want.items()]
+        total = sum(map(len, want.values()))
+        print(f"  guardo {total} bytes en {time.time() - began:.1f} s"
+              f"{', y el disco confirma que quedaron' if all(sure) else ''}")
+        check(all(sure), "el disco no confirma, y el de QEMU sabe hacerlo")
+        # Lo que se sale del archivo, y lo que no se entiende.
+        for what, block, count in ((s.WRITE, d["blocks"], 1), (s.WRITE, d["blocks"] - 1, 2),
+                                   (s.WRITE, 2**64 - 1, 1), (s.WRITE, 2**64 - 1, 2),
+                                   (s.WRITE, 0, 0), (s.WRITE, 0, 17), (s.WRITE, 0, 2**32 - 1),
+                                   (s.READ, d["blocks"], 1), (0, 0, 1), (9, 0, 1)):
+            check(s.do(what, block, count) == -2, f"acepto un pedido imposible: {what} {block} {count}")
+    for at, data in want.items():
+        check(s.get(at, len(data) // 4096) == data, f"lo del bloque {at} no es lo que se guardo")
+    _, now = r.wait(lambda _: True, 1)
+    check(now["panics"] == 0, f"entro en panico {now['panics']} veces")
+    if failures:
+        return 1
+    print("  sigue ahi despues de reiniciar: ok" if again else "  guardado: ok")
+    return 0
+
+
+RESIDENT_NO_CARD = 7
+
+
+def test_plugging(proc, timeout, qmp_path):
+    """Lo de USB se saca en cualquier momento, tambien en el peor (D34)."""
+    r, s = open_storage(proc, timeout)
+    if not s:
+        return 1
+    failures = []
+
+    def check(good, why):
+        if not good:
+            failures.append(why)
+            print(f"  FALLA: {why}")
+        return good
+
+    def order(what, **arguments):
+        why = qmp(qmp_path, {"execute": what, "arguments": arguments})
+        check(not why, f"QEMU no quiso {what}: {why}")
+
+    def pull(name):
+        order("device_del", id=name)
+
+    def stick():
+        order("device_add", driver="usb-storage", id="thestick", drive="stick", bus="usb.0")
+
+    data = os.urandom(3 * 4096)
+    s.put(100, data)
+    rounds = 12
+    for i in range(rounds):
+        if i % 3 == 2:
+            # En el medio de una escritura: que conteste algo, y no se quede esperando.
+            s.write_at("what", struct.pack("<IIQ", s.WRITE, 16, 200))
+            ticket = s.desk()["ticket"] + 1
+            s.write_at("ticket", struct.pack("<Q", ticket))
+        pull("thestick")
+        ok, now = s.wait(Storage.NO_DISK, 10)
+        if not check(ok, f"vuelta {i}: saco el pendrive y no se entero: {now}"):
+            break
+        check(s.do(s.READ, 100, 1) == -1, "contesto de un pendrive que no esta")
+        stick()
+        ok, now = s.wait(Storage.READY, 20)
+        if not check(ok, f"vuelta {i}: volvio el pendrive y no lo encuentra: {now}"):
+            break
+        if not check(s.get(100, 3) == data, f"vuelta {i}: volvio con otra cosa adentro"):
+            break
+    else:
+        print(f"  se saco y se puso el pendrive {rounds} veces, y lo guardado sigue ahi")
+
+    # Y la red, si va por un adaptador. Con una placa comun no hay nada que sacar.
+    _, now = r.wait(lambda _: True, 1)
+    if now["driver"].rstrip(bytes(1)) == b"usb":
+        mac = now["mac"]
+        for i in range(6):
+            pull("theadapter")
+            ok, now = r.wait(lambda s: s["state"] == RESIDENT_NO_CARD, 10)
+            if not check(ok, f"vuelta {i}: saco el adaptador y no se entero: {now}"):
+                break
+            other = mac[:5] + bytes([(mac[5] + i + 1) & 0xFF])
+            order("device_add", driver="usb-net", id="theadapter", netdev="net", bus="usb.0",
+                  mac=other.hex(":"))
+            ok, now = r.wait(lambda s: s["state"] == RESIDENT_RUNNING and any(s["v4"])
+                             and s["mac"] == other, 30)
+            if not check(ok, f"vuelta {i}: volvio el adaptador y no hay red: {now}"):
+                break
+        else:
+            print("  se cambio el adaptador de red 6 veces, y cada vez consiguio direccion")
+    elif check(now["state"] == RESIDENT_RUNNING, f"no llego a andar con la placa: {now}"):
+        # A la placa se le saca el cable, y aparece un adaptador. Y al reves.
+        def on(driver):
+            return r.wait(lambda s: s["state"] == RESIDENT_RUNNING and any(s["v4"])
+                          and s["driver"].startswith(driver) and s["link"], 40)
+        order("set_link", name="net", up=False)
+        order("netdev_add", type="user", id="other")
+        order("device_add", driver="usb-net", id="theadapter", netdev="other", bus="usb.0")
+        ok, now = on(b"usb")
+        if check(ok, f"la placa quedo sin cable y no paso al adaptador: {now}"):
+            check(s.get(100, 3) == data, "al cambiar de placa se perdio el pendrive")
+            order("set_link", name="net", up=True)
+            pull("theadapter")
+            ok, now = on(b"intel")
+            if check(ok, f"saco el adaptador y no volvio a la placa: {now}"):
+                print("  sin cable en la placa paso al adaptador USB, y despues volvio")
+    _, now = r.wait(lambda _: True, 1)
+    check(now["panics"] == 0, f"entro en panico {now['panics']} veces")
+    if failures:
+        return 1
+    print("  enchufar y desenchufar: ok")
+    return 0
 
 
 def inet_sum(data):
@@ -6553,6 +6810,18 @@ def main():
                     help="prueba el lazo completo: claim, write, read, release")
     ap.add_argument("--resident", action="store_true",
                     help="mira al programa que se quedo atendiendo en su nucleo (D31)")
+    ap.add_argument("--store", action="store_true",
+                    help="guarda en el pendrive y lo vuelve a leer (D34)")
+    ap.add_argument("--stored", action="store_true",
+                    help="en otro arranque: comprueba que lo de --store sigue ahi")
+    ap.add_argument("--plug", action="store_true",
+                    help="saca y vuelve a poner el pendrive y el adaptador USB")
+    ap.add_argument("--put", metavar="ARCHIVO", help="guarda ese archivo en el pendrive")
+    ap.add_argument("--get", metavar="ARCHIVO", help="trae del pendrive a ese archivo")
+    ap.add_argument("--block", type=int, default=0, metavar="N",
+                    help="con --put y --get: desde que bloque, de 4096 bytes")
+    ap.add_argument("--blocks", type=int, default=1, metavar="N",
+                    help="con --get: cuantos bloques")
     ap.add_argument("--own-cable", action="store_true",
                     help="con --resident: ser la otra punta del cable de red")
     ap.add_argument("--tunnel", metavar="CLIENTE.CONF",
@@ -6756,6 +7025,12 @@ def main():
             print(f"\n== el kernel contesta el protocolo POR LA RED"
                   f" (puerto {netport}) ==")
             rc |= test_transport(proc, args.timeout, args.arch, netport)
+        if args.store or args.stored:
+            print("\n== lo que se guarda en el pendrive sobrevive (D34) ==")
+            rc |= test_storage(proc, args.timeout, args.stored)
+        if args.plug:
+            print("\n== lo que se enchufa y se desenchufa (D34) ==")
+            rc |= test_plugging(proc, args.timeout, qmp_path)
         if args.resident:
             print("\n== un programa atiende por red, y todavia no le abre a nadie (D31) ==")
             rc |= test_resident(proc, args.timeout, args.arch, netport, other_end)
@@ -6763,6 +7038,21 @@ def main():
             print("\n== el WireGuard de Linux entra por el tunel (D31) ==")
             rc |= test_tunnel(proc, args.timeout, netport, args.tunnel, args.linger, args.arch,
                               qmp_path)
+        if args.put or args.get:
+            print()
+            _, storage = open_storage(proc, args.timeout)
+            if not storage:
+                return 1
+            if args.put:
+                with open(args.put, "rb") as f:
+                    data = f.read()
+                sure = storage.put(args.block, data)
+                print(f"guardado: {len(data)} bytes desde el bloque {args.block}"
+                      f"{'' if sure else ' (el disco no confirma que ya los haya bajado)'}")
+            if args.get:
+                with open(args.get, "wb") as f:
+                    f.write(storage.get(args.block, args.blocks))
+                print(f"traido: {args.blocks} bloques, en {args.get}")
         if args.persist or args.persist_check:
             titulo = ("comprobar que lo grabado sobrevivio al reinicio"
                       if args.persist_check else "grabar un programa en el disco")

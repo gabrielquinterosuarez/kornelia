@@ -122,6 +122,35 @@ fi
 if [ "${NO_SERIAL:-0}" = "1" ]; then
     SERIAL=(-serial none)
 fi
+# STICK=<imagen> enchufa un pendrive, que se arma con `make-stick.py`. Con STICK_BOOT=1 la
+# maquina **arranca de el**, como una de verdad, y no hay otro lado de donde arrancar.
+# NIC=usb-net pone la red en un adaptador USB en vez de en una placa. USBHOST= es el
+# controlador (qemu-xhci, o usb-ehci que es de los de antes), y HUB=1 pone un hub en el medio.
+ESP_ARGS=(-drive "format=raw,file=fat:rw:$WORK/esp-x86_64")
+NIC_ARGS=(-device "${NIC:-e1000},netdev=net")
+USB_ARGS=()
+if [ -n "${STICK:-}" ] || [ "${NIC:-}" = "usb-net" ]; then
+    USB_ARGS=(-device "${USBHOST:-qemu-xhci},id=usb")
+fi
+if [ "${NIC:-}" = "usb-net" ]; then
+    NIC_ARGS=(-device "usb-net,id=theadapter,netdev=net,bus=usb.0")
+fi
+if [ -n "${STICK:-}" ]; then
+    where="bus=usb.0"
+    if [ "${HUB:-0}" = "1" ]; then
+        USB_ARGS+=(-device "usb-hub,bus=usb.0,port=1")
+        where="bus=usb.0,port=1.2"
+    fi
+    if [ "${STICK_BOOT:-0}" = "1" ]; then
+        where="$where,bootindex=0"
+        ESP_ARGS=()
+    fi
+    # Con `-blockdev`: lo que se da con `-drive` se va con el pendrive cuando se lo saca, y
+    # no se lo puede volver a enchufar.
+    USB_ARGS+=(-blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$STICK"
+               -device "usb-storage,id=thestick,drive=stick,$where")
+fi
+
 exec qemu-system-x86_64 \
     -machine q35 \
     `# -cpu max: el modelo por defecto (qemu64) NO tiene paginas de 1 GiB, que` \
@@ -166,9 +195,9 @@ exec qemu-system-x86_64 \
     `# probar el camino de vuelta contra un par de verdad en vez de contra` \
     `# nosotros mismos. NETPORT= lo cambia, para correr las dos a la vez.` \
     -netdev "${NETDEV:-user,id=net,hostfwd=udp::${NETPORT:-15555}-10.0.2.15:5555}" \
-    -device "${NIC:-e1000},netdev=net" \
+    "${USB_ARGS[@]}" "${NIC_ARGS[@]}" \
     "${RNG_ARGS[@]}" \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,unit=1,file=$WORK/OVMF_VARS-x86_64.fd \
-    -drive format=raw,file=fat:rw:$WORK/esp-x86_64 \
+    "${ESP_ARGS[@]}" \
     "${SERIAL[@]}" "${QMP_ARGS[@]}" "${DISPLAY_ARGS[@]}" -no-reboot "$@"

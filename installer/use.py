@@ -21,7 +21,7 @@ const done = arguments[arguments.length - 1];
 (async () => {
   const $ = id => document.getElementById(id), out = [];
   const type = (id, v) => { $(id).value = v; $(id).dispatchEvent(new Event("input")); };
-  const pick = v => document.querySelector(`[value=${v}]`).click();
+  const pick = v => document.querySelector(`[value="${v}"]`).click();
   const see = (what, id, want) => { if (!$(id).textContent.includes(want)) out.push(`${what}: ${$(id).textContent}`); };
   const saved = []; const click = HTMLAnchorElement.prototype.click;
   HTMLAnchorElement.prototype.click = function () { this.download ? saved.push(this.download) : click.call(this); };
@@ -31,6 +31,8 @@ const done = arguments[arguments.length - 1];
     type("cards", "I219-V"); see("por nombre", "cards-say", "las maneja");
     type("cards", "PCI\\VEN_10EC&DEV_8168&SUBSYS_1\nPCI\\VEN_8086&DEV_2723"); see("Realtek", "cards-say", "Tiene driver");
     see("un Wi-Fi", "cards-say", "8086:2723. Puede ser");
+    type("cards", "Bus 002 Device 003: ID 0b95:1790 ASIX"); see("adaptador USB", "cards-say", "AX88179");
+    type("cards", "USB\\VID_0BDA&PID_8153\\1"); see("otro adaptador", "cards-say", "probalo");
     $("add").click(); document.querySelectorAll("[name=how1]")[1].click();
     $("zip").click(); await pause(); see("sin clave", "key1-err", "Falta su clave");
     if (saved.length) out.push("armo un pendrive con la configuracion mal");
@@ -42,8 +44,27 @@ const done = arguments[arguments.length - 1];
     type("where", "192.168.1.88:51820"); if ($("complete").disabled) out.push("no deja completar"); $("complete").click();
     if (saved.join() !== "kornelia-pendrive.zip,kornelia-yo.conf,kornelia-persona-2.conf,kornelia-yo.conf,kornelia-persona-2.conf") out.push(saved.join());
     type("code", "0x816810ecbae3"); see("numero", "code-say", "10ec:8168");
+    see("como guardar", "prompt", "KORNENET"); pick("0"); if ($("prompt").textContent.includes("KORNENET")) out.push("explica como guardar sin lugar");
+    see("cambio el lugar", "done", "Volvé a armar"); pick("64"); $("zip").click(); await until(() => saved.length > 5); see("otro ZIP", "done", "Bajó el ZIP");
     type("v6", "auto "); see("cambio algo", "done", "Volvé a armar"); if (!$("keys").hidden) out.push("ofrece llaves de otro pendrive");
     if (document.documentElement.scrollWidth > innerWidth) out.push("se pasa de ancho");
+    // Copiar directo, contra un pendrive de mentira: Firefox no deja elegir uno de verdad.
+    const disk = {}, folder = at => ({
+      async *keys() { for (const n of new Set(Object.keys(disk).filter(k => k.startsWith(at)).map(k => k.slice(at.length).split("/")[0]))) yield n; },
+      getDirectoryHandle: async n => folder(at + n + "/"),
+      getFileHandle: async n => ({
+        getFile: async () => new Blob(disk[at + n] || []),
+        createWritable: async () => { const got = []; return { write: async p => { got.push(p.slice()); }, close: async () => { disk[at + n] = got; } }; } }) });
+    window.showDirectoryPicker = async () => folder("");
+    const ready = () => $("done").textContent.includes("está listo") || $("done").textContent.includes("No se pudo");
+    const size = n => new Blob(disk[n] || []).size;
+    $("usb").click(); await until(ready); see("copiar", "done", "está listo");
+    if (Object.keys(disk).sort().join() !== "EFI/BOOT/BOOTX64.EFI,KORNELIA.DAT,blob.bin") out.push(Object.keys(disk).join());
+    if (size("KORNELIA.DAT") !== (64 << 20) + 4096) out.push(`mide ${size("KORNELIA.DAT")}`);
+    disk["KORNELIA.DAT"][1][0] = 77; const before = disk["KORNELIA.DAT"], program = disk["blob.bin"];
+    type("v6", "auto"); $("usb").click(); await until(ready); see("copiar de nuevo", "done", "quedaron como estaban");
+    if (disk["KORNELIA.DAT"] !== before) out.push("piso lo guardado");
+    if (disk["blob.bin"] === program) out.push("no cambio el programa");
   } catch (e) { out.push(String(e)); }
   done(out.join(" | ") || "ok");
 })();

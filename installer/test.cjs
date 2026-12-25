@@ -54,35 +54,41 @@ assert.equal(c.withEndpoint("cualquier cosa", "1.2.3.4:5"), null);
 
 assert.deepEqual(c.readCards("PCI\\VEN_10EC&DEV_8168&SUBSYS_12345678\r\nUSB\\VID_0BDA&PID_8153"), ["10ec:8168"]);
 assert.deepEqual(c.readCards("00:1f.6 Ethernet controller [0200]: Intel Corporation I219-V [8086:15bc] (rev 10)"), ["8086:15bc"]);
+assert.deepEqual(c.readCards("Bus 002 Device 003: ID 0bda:8153 Realtek"), []);
+assert.deepEqual(c.readAdapters("USB\\VID_0BDA&PID_8153\\1\nBus 002 Device 003: ID 0b95:1790 ASIX"), ["0bda:8153", "0b95:1790"]);
 assert.deepEqual(c.readCode("0x816810ecbae3"), { card: "10ec:8168" });
 assert.deepEqual(c.readCode("191011bae3"), { card: "1011:0019" });
 assert.ok(c.readCode("bae4").reason.includes("núcleos"));
 
+(async () => {
 const pages = process.argv.slice(2).filter(x => x.endsWith(".html"));
 for (const page of pages) {
   const html = fs.readFileSync(page, "utf8");
   const data = JSON.parse(/<script type="application\/json" id="data">([^]*?)<\/script>/.exec(html)[1]);
   const open = x => new Uint8Array(zlib.gunzipSync(Buffer.from(x, "base64")));
   for (const [arch, x] of Object.entries(data.arches)) {
-    const files = c.usbFiles(arch, open(x.kernel), c.fill(open(x.program), made.settings));
+    const files = c.usbFiles(arch, open(x.kernel), c.fill(open(x.program), made.settings), 16);
     // El ZIP lo abre otro.
     const at = path.join(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "usb-")), "k.zip");
-    fs.writeFileSync(at, c.zip(files));
+    fs.writeFileSync(at, await c.zip(files));
     const listed = execFileSync("python3", ["-c", `
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None
 print(" ".join(f"{i.filename}:{i.file_size}" for i in z.infolist()))`, at]).toString().trim();
-    assert.equal(listed, files.map(([n, b]) => `${n}:${b.length}`).join(" "));
+    assert.equal(listed, files.map(([n, b, size = b.length]) => `${n}:${size}`).join(" "));
+    assert.ok(fs.statSync(at).size < files[0][1].length + files[1][1].length + 100000, "el ZIP no comprime los ceros");
     fs.rmSync(path.dirname(at), { recursive: true });
     const want = process.argv.indexOf("--usb");
     if (want > 0 && process.argv[want + 1] === arch) {
       const to = process.argv[want + 2];
-      for (const [name, bytes] of files) {
-        fs.mkdirSync(path.dirname(path.join(to, name)), { recursive: true });
-        fs.writeFileSync(path.join(to, name), bytes);
+      for (const file of files) {
+        const name = path.join(to, file[0]);
+        fs.mkdirSync(path.dirname(name), { recursive: true });
+        fs.writeFileSync(name, Buffer.concat([...c.pieces(file)]));
       }
       fs.writeFileSync(path.join(to, "cliente.conf"), c.clientFile(made, made.everyone[0], "127.0.0.1:5555"));
     }
   }
 }
 console.log("instalador: ok");
+})().catch(e => { console.error(e); process.exit(1); });

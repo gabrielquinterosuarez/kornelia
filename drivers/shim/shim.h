@@ -23,4 +23,28 @@ struct card {
 	uint8_t mac[6];
 	uint8_t reserved[2];
 };
+
+/* Un pedido a un disco USB. Hay uno por vez, y se contesta solo mientras se siga llamando a
+ * `kornelia_receive`. */
+struct disk_job {
+	/* Que disco. Cada uno que se enchufa recibe un numero nuevo: el de uno que se saco no
+	 * vuelve a valer, aunque sea el mismo. */
+	uint32_t disk;
+	uint32_t what;
+	uint64_t block;
+	uint32_t count;
+	/* Cuanto mide `at`. En READ y WRITE son `count` bloques justos. */
+	uint32_t bytes;
+	void *at;
+	/* Lo que contesta. `done` se escribe al final. */
+	int32_t rc;
+	uint32_t done;
+	uint64_t blocks;
+	uint32_t block_bytes;
+	uint32_t reserved;
+};
+#define DISK_SIZE 0
+#define DISK_READ 1
+#define DISK_WRITE 2
+#define DISK_FLUSH 3
 #endif
